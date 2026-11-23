@@ -327,6 +327,18 @@ describe('runAsync echoes the Idempotency-Key', () => {
     assert.ok(!('idempotency_key' in c.body));
   });
 
+  it('publishes a list result as it is', async () => {
+    const done = nextCompletion();
+    client.automation().runAsync('run_7', async () => ['inbox', 'sent']);
+    assert.deepStrictEqual((await done).body, { status: 'completed', result: ['inbox', 'sent'], error: '' });
+  });
+
+  it('publishes a string result', async () => {
+    const done = nextCompletion();
+    client.automation().runAsync('run_8', async () => 'synced');
+    assert.deepStrictEqual((await done).body, { status: 'completed', result: 'synced', error: '' });
+  });
+
   it('a request without a run ID is not async', async () => {
     const resp = await fetch(appUrl + '/sync', { method: 'POST' });
     assert.strictEqual(resp.status, 200);
