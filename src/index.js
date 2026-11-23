@@ -1146,6 +1146,7 @@ class AutomationClient {
 
   /**
    * Signal async job completion. Called from inside the background job.
+   * result is any JSON value (object, array, string, number).
    * idempotencyKey, the Idempotency-Key of the call this completes, restricts
    * the completion to that try.
    */
@@ -1157,7 +1158,8 @@ class AutomationClient {
 
   /**
    * Run ``work`` in the background and publish its result back to the automation
-   * run when done. ``work`` is an async function returning an object (or null).
+   * run when done. ``work`` is an async function returning any JSON value
+   * (object, array, string, number) or null; core times the run itself.
    * Pass the incoming request (or its headers): the run ID comes from its
    * Localitas-Automation-Run-ID header and its Idempotency-Key is echoed, so
    * the completion ends only the try that made the call. A run ID string
@@ -1165,14 +1167,13 @@ class AutomationClient {
    * Returns true if the call was an automation's (so the handler should
    * respond 202 immediately), false otherwise — mirroring the Go RunAsync pattern.
    * @param {string|{headers: Object}|Headers|Object} runIdOrReq
-   * @param {() => Promise<object|null>} work
+   * @param {() => Promise<*>} work
    * @returns {boolean}
    */
   runAsync(runIdOrReq, work) {
     const { runId, idempotencyKey } = asyncCall(runIdOrReq);
     if (!runId) return false;
     (async () => {
-      const start = Date.now();
       let status = 'completed';
       let error = '';
       let result = null;
@@ -1183,7 +1184,6 @@ class AutomationClient {
         error = String(err && err.message ? err.message : err);
       }
       if (result === null || result === undefined) result = {};
-      result.duration_ms = Date.now() - start;
       await this.publishResult(runId, status, result, error, { idempotencyKey });
     })();
     return true;
