@@ -70,6 +70,15 @@ describe('scope', () => {
     assert.throws(() => scope.requireScope(header, scope.SCOPE_ADMIN), (e) => e.status === 403);
     assert.throws(() => scope.requireScope('', scope.SCOPE_READ), (e) => e.status === 401);
   });
+  // Core forwards the node's own work (Homebase, the CLI, this Mac's apps
+  // holding the node's token) as a signed token with "sys": admin, no
+  // person. A forged one is refused like any other.
+  it('admits the system caller', () => {
+    const claims = scope.requireScope('Bearer ' + sign(7, { sys: true, permission: 'admin' }), scope.SCOPE_ADMIN);
+    assert.strictEqual(claims.sys, true);
+    assert.ok(!claims.user_id);
+    assert.throws(() => scope.requireScope('Bearer ' + sign(0, { sys: true, permission: 'admin' }), scope.SCOPE_READ), (e) => e.status === 401);
+  });
 });
 
 describe('crypto', () => {

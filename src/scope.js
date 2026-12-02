@@ -166,7 +166,9 @@ function identityFromAuthHeader(authorization) {
  */
 function requireScope(authorization, required) {
   const claims = identityFromAuthHeader(authorization);
-  if (!claims.user_id && !claims.email) {
+  // `sys` is the system caller: the node itself (core's own work, Homebase,
+  // the CLI, this Mac's apps holding the node's token), no person.
+  if (!claims.sys && !claims.user_id && !claims.email) {
     const err = new Error('authorization required');
     err.status = 401;
     throw err;
