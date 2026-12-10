@@ -62,10 +62,18 @@ describe('identity tokens', () => {
     assert.deepStrictEqual([c.user_id, c.permission, c.exp], ['u1', 'write', T0 + 300]);
   });
 
-  it('rejects expired and future tokens', () => {
+  it('rejects expired tokens', () => {
     scope.parseBearerToken(GOLDEN_TOKEN, { now: T0 + 300 + 119 });
     assert.throws(() => scope.parseBearerToken(GOLDEN_TOKEN, { now: T0 + 300 + 121 }), /expired/);
-    assert.throws(() => scope.parseBearerToken(GOLDEN_TOKEN, { now: T0 - 121 }), /future/);
+  });
+
+  // A container's clock stops while its Mac sleeps and is behind for a
+  // while after it wakes: a token core just minted then looks issued in the
+  // future. It is core's all the same; only expiry ends it.
+  it("an app whose clock is behind takes core's token", () => {
+    for (const behind of [121, 15 * 60, 9 * 3600]) {
+      assert.strictEqual(scope.parseBearerToken(GOLDEN_TOKEN, { now: T0 - behind }).user_id, 'u1');
+    }
   });
 
   it("rejects another cluster's key", () => {
