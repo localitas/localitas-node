@@ -513,8 +513,13 @@ class LocalitasClient {
 
   // ── Notifications ──────────────────────────────────────────
 
-  async createNotification({ title, message = '', app = '', level = '' }) {
-    return this._do('POST', '/api/notifications', { app, level, title, message });
+  // A person's token may leave `to` out: the notification goes to their own
+  // inbox. The node's own token has no inbox and must name one:
+  // { user_id } or { admins: true }.
+  async createNotification({ title, message = '', app = '', level = '', to }) {
+    const body = { app, level, title, message };
+    if (to) body.to = to;
+    return this._do('POST', '/api/notifications', body);
   }
 
   // ── Cache ──────────────────────────────────────────────────
