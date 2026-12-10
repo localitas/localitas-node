@@ -99,7 +99,8 @@ function hasScope(userScope, required) {
  *  LOCALITAS_IDENTITY_PUBLIC_KEY or the key loadIdentityPublicKey fetched) and
  *  return its claims { user_id, email, name, permission, iat, exp }. Throws for
  *  an unsigned, tampered or wrong-key token, and one expired (beyond two
- *  minutes of clock skew) or issued in the future. Legacy tokens — signed with
+ *  minutes of clock skew). A token that looks issued in the future is taken:
+ *  the app's clock may be behind core's. Legacy tokens — signed with
  *  anything but an Ed25519 key, or without an expiry — are always refused.
  *  `now` (unix seconds) is for tests. */
 function parseBearerToken(token, { now } = {}) {
@@ -131,8 +132,10 @@ function parseBearerToken(token, { now } = {}) {
   const exp = Number(claims.exp || 0);
   if (!exp) throw new Error('legacy identity tokens are no longer accepted');
   const current = now === undefined ? Date.now() / 1000 : now;
+  // When a token was issued is no reason to refuse it: an app's clock can
+  // be behind core's (a container's stops while its Mac sleeps), and the
+  // token is core's all the same. Only its expiry ends it.
   if (current > exp + CLOCK_SKEW) throw new Error('identity token expired');
-  if (Number(claims.iat || 0) > current + CLOCK_SKEW) throw new Error('identity token issued in the future');
   return claims;
 }
 
