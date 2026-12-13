@@ -1178,6 +1178,7 @@ class AutomationClient {
   runAsync(runIdOrReq, work) {
     const { runId, idempotencyKey } = asyncCall(runIdOrReq);
     if (!runId) return false;
+    const completer = this._jobAutomation(runIdOrReq);
     (async () => {
       let status = 'completed';
       let error = '';
@@ -1189,9 +1190,30 @@ class AutomationClient {
         error = String(err && err.message ? err.message : err);
       }
       if (result === null || result === undefined) result = {};
-      await this.publishResult(runId, status, result, error, { idempotencyKey });
+      await completer.publishResult(runId, status, result, error, { idempotencyKey });
     })();
     return true;
+  }
+
+  /**
+   * This client acting with the token core sent with the call (a request,
+   * or its headers) when it is a job's token, minted for the try the call
+   * is: it lasts as long as that try, a job of days included, and completes
+   * it. Any other call is completed with the app's own token.
+   * @returns {AutomationClient}
+   */
+  _jobAutomation(runIdOrReq) {
+    if (!runIdOrReq || typeof runIdOrReq === 'string') return this;
+    const headers = runIdOrReq.headers && typeof runIdOrReq.headers === 'object' ? runIdOrReq.headers : runIdOrReq;
+    const { parseBearerToken, tokenFromAuthHeader } = require('./scope');
+    const token = tokenFromAuthHeader(headerValue(headers, 'Authorization'));
+    if (!token) return this;
+    try {
+      if (!parseBearerToken(token).try) return this;
+    } catch {
+      return this;
+    }
+    return this._client.withToken(token).automation();
   }
 
   /**
