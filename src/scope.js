@@ -147,15 +147,22 @@ function tokenFromAuthHeader(authorization) {
 }
 
 /** Parse the caller's identity claims from an Authorization header, or {} if
- *  absent/invalid. */
+ *  absent/invalid. Core addresses each identity it hands an app to that
+ *  app's ID (LOCALITAS_APP_ID, set for an app core started): an app that
+ *  knows its ID takes no token addressed to another, so no app can pass on
+ *  one it was handed as core's word or as the person's. */
 function identityFromAuthHeader(authorization) {
   const token = tokenFromAuthHeader(authorization);
   if (!token) return {};
+  let claims;
   try {
-    return parseBearerToken(token);
+    claims = parseBearerToken(token);
   } catch (_) {
     return {};
   }
+  const appId = process.env.LOCALITAS_APP_ID || '';
+  if (appId && claims.aud !== 'app:' + appId) return {};
+  return claims;
 }
 
 /**

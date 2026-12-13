@@ -107,6 +107,44 @@ describe('identity tokens', () => {
   });
 });
 
+// Core addresses each identity it hands an app to that app's ID
+// (LOCALITAS_APP_ID): an app takes only those, so another app cannot pass it
+// one it was handed, as core's word or as the person's.
+describe('identity tokens addressed to this app', () => {
+  const THIS_APP = 'app_0123456789abcdef0123456789abcdef';
+  const OTHER_APP = 'app_fedcba9876543210fedcba9876543210';
+  const header = (claims) => {
+    const now = Math.floor(Date.now() / 1000);
+    return 'Bearer ' + signEd25519(7, { ...claims, iat: now, exp: now + 300 });
+  };
+
+  beforeEach(() => {
+    scope.setIdentityPublicKeys(GOLDEN_PUBLIC_KEY);
+  });
+
+  it('takes only tokens addressed to it', async () => {
+    await withEnv({ LOCALITAS_APP_ID: THIS_APP }, () => {
+      for (const [claims, taken] of [
+        [{ sys: true, aud: 'app:' + THIS_APP }, true],
+        [{ sys: true, aud: 'app:' + OTHER_APP }, false],
+        [{ sys: true, aud: 'ext-app' }, false],
+        [{ user_id: 'u1', permission: 'read', aud: 'app:' + THIS_APP }, true],
+        [{ user_id: 'u1', permission: 'read', aud: 'app:' + OTHER_APP }, false],
+      ]) {
+        const got = scope.identityFromAuthHeader(header(claims));
+        assert.strictEqual(Object.keys(got).length > 0, taken, JSON.stringify(claims));
+        if (!taken) assert.throws(() => scope.requireScope(header(claims), scope.SCOPE_READ), /authorization required/);
+      }
+    });
+  });
+
+  it('an app that does not know its ID takes any', async () => {
+    await withEnv({ LOCALITAS_APP_ID: '' }, () => {
+      assert.ok(Object.keys(scope.identityFromAuthHeader(header({ sys: true, aud: 'app:' + OTHER_APP }))).length > 0);
+    });
+  });
+});
+
 describe('identity tokens with core', () => {
   let server;
   let url;
