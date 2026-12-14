@@ -174,11 +174,24 @@ function identityFromAuthHeader(authorization) {
  * Framework-agnostic — call from an Express middleware passing
  * `req.headers.authorization`.
  */
+/**
+ * The internal ID of the app whose call this is: another installed app,
+ * calling this one through core at the level its roles give it (the
+ * claims' permission), with no person and not as core. Empty for a
+ * person's request and for core's own.
+ */
+function callerApp(claims) {
+  if (claims.sys || claims.user_id) return '';
+  return claims.app || '';
+}
+
 function requireScope(authorization, required) {
   const claims = identityFromAuthHeader(authorization);
   // `sys` is the system caller: the node itself (core's own work, Homebase,
   // the CLI, this Mac's apps holding the node's token), no person.
-  if (!claims.sys && !claims.user_id && !claims.email) {
+  // `app` with no person is another app, calling this one through core at
+  // the level its roles give it here (callerApp).
+  if (!claims.sys && !claims.user_id && !claims.email && !claims.app) {
     const err = new Error('authorization required');
     err.status = 401;
     throw err;
@@ -207,4 +220,5 @@ module.exports = {
   tokenFromAuthHeader,
   identityFromAuthHeader,
   requireScope,
+  callerApp,
 };

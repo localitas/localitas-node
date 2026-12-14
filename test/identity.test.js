@@ -143,6 +143,20 @@ describe('identity tokens addressed to this app', () => {
       assert.ok(Object.keys(scope.identityFromAuthHeader(header({ sys: true, aud: 'app:' + OTHER_APP }))).length > 0);
     });
   });
+
+  // Another app's job calls this app through core, which tells it which
+  // app calls and at what level its roles let it: no person, and not core.
+  it('another app reaches this one at its level', async () => {
+    await withEnv({ LOCALITAS_APP_ID: THIS_APP }, () => {
+      const aud = 'app:' + THIS_APP;
+      const claims = scope.requireScope(header({ app: OTHER_APP, job: 'scan-attachments', permission: 'write', aud }), scope.SCOPE_WRITE);
+      assert.strictEqual(scope.callerApp(claims), OTHER_APP);
+      assert.ok(!claims.user_id && !claims.sys);
+      assert.throws(() => scope.requireScope(header({ app: OTHER_APP, permission: 'read', aud }), scope.SCOPE_WRITE), /insufficient permission/);
+      const person = scope.requireScope(header({ user_id: 'u1', permission: 'read', app: OTHER_APP, aud }), scope.SCOPE_READ);
+      assert.strictEqual(scope.callerApp(person), '');
+    });
+  });
 });
 
 describe('identity tokens with core', () => {
