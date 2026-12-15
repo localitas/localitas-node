@@ -488,6 +488,23 @@ class LocalitasClient {
     return result?.users || [];
   }
 
+  /**
+   * What every app asks for in its roles.json, read from the apps now:
+   * { requests: [{ app, request, role, status }], problems: [...] }, status
+   * pending, approved or changed. Admins only.
+   */
+  async listRoleRequests() {
+    return this._do('GET', '/api/app-roles');
+  }
+
+  /**
+   * Approve the role app asks for as name, as the app asks it now: it is
+   * saved as a role for that app alone, returned. Admins only.
+   */
+  async approveRoleRequest(app, name) {
+    return this._do('POST', `/api/app-roles/${esc(app)}/${esc(name)}/approve`);
+  }
+
   async listGroups() {
     const result = await this._do('GET', '/api/groups');
     return result?.groups || [];
