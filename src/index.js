@@ -533,6 +533,16 @@ class LocalitasClient {
     });
   }
 
+  /**
+   * Replace credential publicId's secret data, keeping its name and
+   * address: what a job writes for a token that rotates. A person needs
+   * write on it; a job needs both sides: its owner shares it with
+   * Localitas at write, and a role opens it to the job at write.
+   */
+  async vaultUpdateSecrets(publicId, data) {
+    return this._do('PUT', `/apps/vault/api/credentials/${esc(publicId)}/secrets`, { data });
+  }
+
   async vaultDeleteCredential(publicId) {
     return this._do('DELETE', `/apps/vault/api/credentials/${esc(publicId)}`);
   }
