@@ -44,6 +44,16 @@ class APIError extends Error {
   }
 }
 
+/**
+ * Whether err is core refusing the request (a 4xx other than 408 and 429):
+ * asking again will be refused again, so a caller stops and says why
+ * instead of retrying.
+ * @returns {boolean}
+ */
+function isRefused(err) {
+  return err instanceof APIError && err.statusCode >= 400 && err.statusCode < 500 && err.statusCode !== 408 && err.statusCode !== 429;
+}
+
 /** A client is missing configuration it cannot guess, such as CORE_URL. */
 class ConfigError extends Error {
   constructor(message) {
@@ -191,6 +201,27 @@ class LocalitasClient {
 
   withToken(token) {
     return new LocalitasClient(this.baseUrl, token);
+  }
+
+  /**
+   * This client acting with the token core sent with a call (a request, or
+   * its headers) when the call is a job's, minted for its try: what the
+   * job's work does at core is what the roles give that job, for as long as
+   * the try runs. This client itself for any other call.
+   * @returns {LocalitasClient}
+   */
+  forJob(req) {
+    if (!req || typeof req === 'string') return this;
+    const headers = req.headers && typeof req.headers === 'object' ? req.headers : req;
+    const { parseBearerToken, tokenFromAuthHeader } = require('./scope');
+    const token = tokenFromAuthHeader(headerValue(headers, 'Authorization'));
+    if (!token) return this;
+    try {
+      if (!parseBearerToken(token).try) return this;
+    } catch {
+      return this;
+    }
+    return this.withToken(token);
   }
 
   /**
@@ -1203,17 +1234,8 @@ class AutomationClient {
    * @returns {AutomationClient}
    */
   _jobAutomation(runIdOrReq) {
-    if (!runIdOrReq || typeof runIdOrReq === 'string') return this;
-    const headers = runIdOrReq.headers && typeof runIdOrReq.headers === 'object' ? runIdOrReq.headers : runIdOrReq;
-    const { parseBearerToken, tokenFromAuthHeader } = require('./scope');
-    const token = tokenFromAuthHeader(headerValue(headers, 'Authorization'));
-    if (!token) return this;
-    try {
-      if (!parseBearerToken(token).try) return this;
-    } catch {
-      return this;
-    }
-    return this._client.withToken(token).automation();
+    const job = this._client.forJob(runIdOrReq);
+    return job === this._client ? this : job.automation();
   }
 
   /**
@@ -1536,7 +1558,7 @@ const automation = require('./automation');
 
 module.exports = {
   LocalitasClient, Database, CacheRef, ListRef, SetRef, HashRef, SortedSetRef,
-  QueueRef, StackRef, PubSubRef, PubSubWS, AutomationClient, APIError, Announcement, defaultToken,
+  QueueRef, StackRef, PubSubRef, PubSubWS, AutomationClient, APIError, isRefused, Announcement, defaultToken,
   AppRef, ConfigError, cacheSocketUrl, coreUrlFromEnv,
   AUTOMATION_RUN_ID_HEADER, IDEMPOTENCY_KEY_HEADER, PHASE_RAFT_READY, PHASE_SERVING, PHASE_READY,
   ...automation,

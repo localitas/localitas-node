@@ -61,4 +61,34 @@ describe('runAsync completes with the job\'s own token', () => {
       assert.strictEqual(await nextBearer(), 'Bearer ' + completesWith);
     }
   });
+
+  // The work of a job core called makes its calls with the job's token,
+  // through forJob, so a role given to that job is what the work gets; a
+  // call that is not a job's works with the app's own token.
+  it('lets the work call core with the job\'s token', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const job = signEd25519(7, { sys: true, permission: 'admin', run: 'r1', try: 'r1/sync/1', iat: now, exp: now + 3600 });
+    const person = signEd25519(7, { user_id: 'u1', email: 'a@b.c', permission: 'write', iat: now, exp: now + 300 });
+    const app = new LocalitasClient(baseUrl).withToken('lt_app');
+    for (const [sent, callsWith] of [[job, job], [person, 'lt_app'], ['', 'lt_app']]) {
+      const headers = { [AUTOMATION_RUN_ID_HEADER]: 'r1', 'Idempotency-Key': 'r1/sync/1' };
+      if (sent) headers.Authorization = 'Bearer ' + sent;
+      const jobClient = app.forJob({ headers });
+      assert.strictEqual(app.automation().runAsync({ headers }, async () => { await jobClient.listUsers(); return null; }), true);
+      assert.strictEqual(await nextBearer(), 'Bearer ' + callsWith, 'the work\'s call');
+      await nextBearer();
+    }
+  });
+});
+
+describe('isRefused', () => {
+  // Core refusing a request is no reason to ask again; core failing, or
+  // being too busy, is.
+  it('tells a refusal from a failure', () => {
+    const { APIError, isRefused } = require('../src/index');
+    for (const [status, want] of [[403, true], [400, true], [404, true], [429, false], [408, false], [503, false]]) {
+      assert.strictEqual(isRefused(new APIError('GET', '/x', status, '')), want, String(status));
+    }
+    assert.strictEqual(isRefused(new Error('connection refused')), false);
+  });
 });
