@@ -2,7 +2,9 @@
  * Embedded-style SQL migration runner — mirrors the Go client's migrator.go.
  *
  * Loads `.sql` files from a directory, tracks applied versions in a
- * `schema_migrations` table, and applies pending migrations idempotently.
+ * `schema_migrations` table, which reaches its current shape through
+ * migrations of its own (bookkeeping.js), and applies pending migrations
+ * idempotently.
  * Run at app startup and from your `POST /migrations/run` endpoint.
  *
  * Filenames must match `YYYYMMDD-HHMMSS-MMM-description.sql`
@@ -11,6 +13,12 @@
 
 const fs = require('fs');
 const path = require('path');
+const {
+  MIGRATIONS_TABLE_GENESIS,
+  BOOKKEEPING_MIGRATIONS,
+  RECORD_MIGRATION_ONCE,
+  recordStatement,
+} = require('./bookkeeping');
 
 const TIMESTAMP_RE = /^(\d{8})-(\d{6})-(\d{3})-(.+)\.sql$/;
 const LEGACY_RE = /^(\d+)_(.+)\.sql$/;
@@ -50,12 +58,11 @@ class Migrator {
    *  transaction is conditional on the version not being recorded yet: core
    *  skips the others' transactions, which leaves no failed write in its
    *  replicated log. A core without conditional transactions fails them on
-   *  the version's primary key instead, which is handled the same way. */
+   *  the version's primary key instead: a migration whose transaction failed
+   *  but whose version is then found recorded was applied by another
+   *  instance. */
   async run() {
-    await this._exec(
-      'CREATE TABLE IF NOT EXISTS schema_migrations (' +
-      'version TEXT PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)'
-    );
+    await this._exec(MIGRATIONS_TABLE_GENESIS);
 
     const result = await this._query('SELECT version FROM schema_migrations');
     const applied = new Set((result?.rows || []).map((r) => r[0]));
@@ -67,7 +74,7 @@ class Migrator {
           console.info(`migration ${m.version}_${m.name} was applied by another node`);
         }
       } catch (err) {
-        if (isVersionTaken(err)) {
+        if (await this._recorded(m.version)) {
           console.info(`migration ${m.version}_${m.name} was applied by another node`);
           continue;
         }
@@ -84,7 +91,7 @@ class Migrator {
   async _apply(m) {
     const result = await this._execTx([
       {
-        sql: 'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
+        sql: recordStatement(m.version),
         args: [m.version, m.name, Math.floor(Date.now() / 1000)],
       },
       ...splitSql(m.sql).map((sql) => ({ sql, args: [] })),
@@ -100,15 +107,18 @@ class Migrator {
         if (!isIdempotentError(err)) throw err;
       }
     }
-    await this._exec(
-      'INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
-      m.version, m.name, Math.floor(Date.now() / 1000)
-    );
+    await this._exec(RECORD_MIGRATION_ONCE, m.version, m.name, Math.floor(Date.now() / 1000));
   }
-}
 
-function isVersionTaken(err) {
-  return String(err && err.message ? err.message : err).includes('UNIQUE constraint failed: schema_migrations.version');
+  /** Resolves true when `version` is recorded as applied. */
+  async _recorded(version) {
+    try {
+      const result = await this._query(VERSION_RECORDED, version);
+      return Boolean(result && result.rows && result.rows.length);
+    } catch {
+      return false;
+    }
+  }
 }
 
 function loadMigrations(dir) {
@@ -118,7 +128,7 @@ function loadMigrations(dir) {
     return { version, name, sql: fs.readFileSync(path.join(dir, fname), 'utf8') };
   });
   migrations.sort((a, b) => (a.version < b.version ? -1 : a.version > b.version ? 1 : 0));
-  return migrations;
+  return [...BOOKKEEPING_MIGRATIONS, ...migrations];
 }
 
 function parseFilename(fname) {
