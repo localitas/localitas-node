@@ -7,7 +7,10 @@
 const { LocalitasClient, APIError } = require('../src/index.js');
 const assert = require('assert');
 
-const INTEG_URL = 'http://localhost:9090';
+const { integNodeURL, integNodeWSURL } = require('./integ_env.js');
+
+const INTEG_URL = integNodeURL(1);
+const INTEG_WS_URL = integNodeWSURL(1);
 // The integration cluster's seeded API token for alice@test.local
 // (core seeds/005_integ_api_token.sql).
 const INTEG_TOKEN = 'lt_integ_a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2';
@@ -276,7 +279,7 @@ async function main() {
   if (WebSocket) {
     await test('websocket subscribe and publish', () => withCache('ws', async (cache) => {
       const name = cache._name;
-      const wsUrl = `ws://localhost:9090/apps/cache/ws/${name}`;
+      const wsUrl = `${INTEG_WS_URL}/apps/cache/ws/${name}`;
 
       return new Promise((resolve, reject) => {
         const ws = new WebSocket(wsUrl, { headers: { Authorization: `Bearer ${INTEG_TOKEN}` } });
@@ -310,7 +313,7 @@ async function main() {
 
     await test('websocket two clients broadcast', () => withCache('ws2', async (cache) => {
       const name = cache._name;
-      const wsUrl = `ws://localhost:9090/apps/cache/ws/${name}`;
+      const wsUrl = `${INTEG_WS_URL}/apps/cache/ws/${name}`;
 
       return new Promise((resolve, reject) => {
         const timeout = setTimeout(() => { reject(new Error('timeout')); }, 5000);
@@ -380,7 +383,7 @@ async function main() {
       assert.strictEqual(noted, b);
       const c = await ch.publish('c');
 
-      const ps = new PubSubWS({ url: `ws://localhost:9090/apps/cache/ws/${cache._name}`, token: INTEG_TOKEN });
+      const ps = new PubSubWS({ url: `${INTEG_WS_URL}/apps/cache/ws/${cache._name}`, token: INTEG_TOKEN });
       try {
         const seen = collector();
         ps.watch('events', noted, seen.add);
@@ -399,7 +402,7 @@ async function main() {
       const ch = cache.pubSub('events');
       for (const v of ['old1', 'old2', 'old3']) await ch.publish(v);
 
-      const ps = new PubSubWS({ url: `ws://localhost:9090/apps/cache/ws/${cache._name}`, token: INTEG_TOKEN });
+      const ps = new PubSubWS({ url: `${INTEG_WS_URL}/apps/cache/ws/${cache._name}`, token: INTEG_TOKEN });
       try {
         const started = new Promise((resolve, reject) => {
           ps.on('subscribed', resolve);
@@ -423,7 +426,7 @@ async function main() {
       const seqs = [];
       for (let i = 0; i < 5; i++) seqs.push(await ch.publish(`m${i}`));
 
-      const ps = new PubSubWS({ url: `ws://localhost:9090/apps/cache/ws/${cache._name}`, token: INTEG_TOKEN, batchSize: 2 });
+      const ps = new PubSubWS({ url: `${INTEG_WS_URL}/apps/cache/ws/${cache._name}`, token: INTEG_TOKEN, batchSize: 2 });
       try {
         const seen = collector();
         ps.subscribe('events', 'batched', seen.add);

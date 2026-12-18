@@ -10,7 +10,9 @@ const os = require('os');
 const path = require('path');
 const { LocalitasClient, Migrator } = require('../src/index');
 
-const NODE_URLS = ['http://localhost:9090', 'http://localhost:9190'];
+const { integNodeURL } = require('./integ_env.js');
+
+const NODE_URLS = [integNodeURL(1), integNodeURL(2)];
 // The integration cluster's seeded API token for alice@test.local
 // (core seeds/005_integ_api_token.sql).
 const INTEG_TOKEN = 'lt_integ_a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2';
