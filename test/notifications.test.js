@@ -52,4 +52,10 @@ describe('createNotification', () => {
     await client.createNotification({ title: 'backup failed', to: { admins: true } });
     assert.deepStrictEqual(bodies[0].to, { admins: true });
   });
+
+  it('asks core to push it', async () => {
+    bodies = [];
+    await client.createNotification({ title: 'backup failed', to: { admins: true }, delivery: 'push' });
+    assert.strictEqual(bodies[0].delivery, 'push');
+  });
 });

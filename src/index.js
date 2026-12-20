@@ -605,9 +605,11 @@ class LocalitasClient {
 
   // A person's token may leave `to` out: the notification goes to their own
   // inbox. The node's own token has no inbox and must name one:
-  // { user_id } or { admins: true }.
-  async createNotification({ title, message = '', app = '', level = '', to }) {
+  // { user_id } or { admins: true }. delivery 'push' also sends it to each
+  // of its people's Pushover; 'silent' shows no toast.
+  async createNotification({ title, message = '', app = '', level = '', to, delivery }) {
     const body = { app, level, title, message };
+    if (delivery) body.delivery = delivery;
     if (to) body.to = to;
     return this._do('POST', '/api/notifications', body);
   }
