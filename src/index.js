@@ -103,6 +103,58 @@ class APIError extends Error {
 }
 
 /**
+ * A call core gave no answer to: the connection was refused or dropped, or
+ * the answer stopped coming. It names the call and the node it went to, as
+ * Go's *url.Error does; `cause` is fetch's error and `code` the system's
+ * (ECONNREFUSED, ECONNRESET, UND_ERR_SOCKET, ...). A write that ends so may
+ * have been applied, unless the connection was refused: it is not sent
+ * again.
+ */
+class TransportError extends Error {
+  constructor(method, url, cause) {
+    let inner = cause;
+    while (inner?.cause) inner = inner.cause;
+    super(`${method} ${url}: ${transportReason(inner)}`, { cause });
+    this.name = 'TransportError';
+    this.method = method;
+    this.url = url;
+    this.code = transportCode(cause);
+  }
+}
+
+/** What e, the innermost of fetch's errors, says happened. */
+function transportReason(e) {
+  if (e?.message) return e.message;
+  const each = Array.isArray(e?.errors) ? e.errors.map((x) => x?.message).filter(Boolean) : [];
+  return each.length ? each.join('; ') : String(e?.code ?? e);
+}
+
+/** The system code along e's causes (or among an AggregateError's). */
+function transportCode(e) {
+  for (; e; e = e.cause) {
+    if (e.code) return e.code;
+    const coded = Array.isArray(e.errors) ? e.errors.find((x) => x?.code) : undefined;
+    if (coded) return coded.code;
+  }
+  return undefined;
+}
+
+/**
+ * fetch(url, opts) and its answer's text. A call core gave no answer to
+ * rejects with the TransportError naming it, but one the caller's own
+ * signal ended, which rejects as the signal did.
+ */
+async function send(method, url, opts) {
+  try {
+    const resp = await fetch(url, { ...opts, method });
+    return { resp, text: await resp.text() };
+  } catch (e) {
+    if (opts.signal?.aborted) throw e;
+    throw new TransportError(method, url, e);
+  }
+}
+
+/**
  * Whether err is core refusing the request (a 4xx other than 408 and 429):
  * asking again will be refused again, so a caller stops and says why
  * instead of retrying.
@@ -456,8 +508,7 @@ class LocalitasClient {
   /** Ask core's readiness endpoint once, held up to READY_POLL_TIMEOUT_S. */
   async _askReady(phase, signal) {
     const path = `/api/system/ready?phase=${esc(phase)}&timeout=${READY_POLL_TIMEOUT_S}s`;
-    const resp = await fetch(this._url(path), { signal });
-    const text = await resp.text();
+    const { resp, text } = await send('GET', this._url(path), { signal });
     if (resp.status !== 200 && resp.status !== 503) throw new APIError('GET', path, resp.status, text);
     let answer = null;
     try {
@@ -678,10 +729,7 @@ class LocalitasClient {
     const headers = { 'Content-Type': 'text/plain' };
     const bearer = await this._bearer();
     if (bearer) headers['Authorization'] = `Bearer ${bearer}`;
-    const resp = await fetch(this._url('/apps/tsdb/api/ingest'), {
-      method: 'POST', headers, body: lines,
-    });
-    const text = await resp.text();
+    const { resp, text } = await send('POST', this._url('/apps/tsdb/api/ingest'), { headers, body: lines });
     if (!resp.ok) throw new APIError('POST', '/apps/tsdb/api/ingest', resp.status, text);
     return text ? (JSON.parse(text).accepted || 0) : 0;
   }
@@ -749,8 +797,7 @@ class LocalitasClient {
       opts.body = stringifyJSON(body);
     }
 
-    const resp = await fetch(url, opts);
-    const text = await resp.text();
+    const { resp, text } = await send(method, url, opts);
 
     if (!resp.ok) {
       throw new APIError(method, path, resp.status, text);
@@ -1796,7 +1843,7 @@ const automation = require('./automation');
 
 module.exports = {
   LocalitasClient, Database, CacheRef, ListRef, SetRef, HashRef, SortedSetRef,
-  QueueRef, StackRef, PubSubRef, PubSubWS, AutomationClient, APIError, isRefused, Announcement, defaultToken,
+  QueueRef, StackRef, PubSubRef, PubSubWS, AutomationClient, APIError, TransportError, isRefused, Announcement, defaultToken,
   AppRef, ConfigError, InvalidCacheKeyError, NotTextError, cacheSocketUrl, coreUrlFromEnv,
   AUTOMATION_RUN_ID_HEADER, IDEMPOTENCY_KEY_HEADER, PHASE_RAFT_READY, PHASE_SERVING, PHASE_READY,
   ...automation,
