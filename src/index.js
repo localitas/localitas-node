@@ -703,7 +703,7 @@ class LocalitasClient {
 
   /** Create a named in-memory cache. */
   async createCache(name) {
-    return this._do('POST', '/apps/cache/api/caches', { name });
+    return this._do('POST', '/apps/cache/api/caches', { name: text("a cache's name", name) });
   }
 
   /** List all named caches. */
@@ -759,8 +759,14 @@ class LocalitasClient {
     return text ? parseJSON(text) : null;
   }
 
-  /** Call a cache data endpoint and return the result of core's envelope. */
+  /**
+   * Call a cache data endpoint and return the result of core's envelope.
+   * Every string the cache is given is text: a body holding bytes, or a
+   * string with a lone surrogate, rejects with NotTextError before it is
+   * sent.
+   */
   async _cacheDo(method, path, body = null) {
+    texts("a cache's string", body);
     const r = await this._do(method, path, body);
     if (r === null || typeof r !== 'object' || !('result' in r)) {
       throw new Error(`${method} ${path}: response has no result envelope: ${JSON.stringify(r)}`);
@@ -951,6 +957,25 @@ function text(what, value) {
     throw new NotTextError(`${what} holds a lone surrogate, not text`);
   }
   return value;
+}
+
+/**
+ * Throws NotTextError unless every string in value (a JSON body: objects,
+ * arrays, their keys and their items) is text.
+ */
+function texts(what, value) {
+  if (value instanceof Uint8Array || value instanceof ArrayBuffer) {
+    text(what, value);
+  } else if (Array.isArray(value)) {
+    for (const v of value) texts(what, v);
+  } else if (value !== null && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value)) {
+      text(what, k);
+      texts(what, v);
+    }
+  } else {
+    text(what, value);
+  }
 }
 
 /**
@@ -1611,6 +1636,7 @@ class PubSubWS {
    * @param {number} [opts.maxAgeSeconds] - Auto-expire messages older than this many seconds.
    */
   publish(channel, value, opts = {}) {
+    texts('a message', [channel, value]);
     const msg = { action: 'publish', channel, value };
     if (opts.maxSize) msg.max_size = opts.maxSize;
     if (opts.maxAgeSeconds) msg.max_age_seconds = opts.maxAgeSeconds;
