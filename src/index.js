@@ -49,12 +49,47 @@ function parseJSON(text) {
   ));
 }
 
+// A Buffer or Uint8Array is written as a BLOB, {"base64": ...}, as the data
+// API binds and answers one, and a number JSON has none for (an infinity,
+// NaN) as {"real": "Infinity"}, which core refuses as an argument where
+// JSON.stringify would write null and so bind NULL. The replacer reads the
+// holder's own value: JSON.stringify hands it a Buffer's toJSON.
 function stringifyJSON(body) {
-  return JSON.stringify(body, (key, value) => {
+  return JSON.stringify(body, function replace(key, value) {
+    const raw = this[key];
+    if (raw instanceof Uint8Array) return { base64: Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('base64') };
     if (typeof value === 'bigint') return JSON.rawJSON(value.toString());
     if (Object.is(value, -0)) return JSON.rawJSON('-0.0');
+    if (typeof value === 'number' && !Number.isFinite(value)) {
+      return { real: Number.isNaN(value) ? 'NaN' : (value > 0 ? 'Infinity' : '-Infinity') };
+    }
     return value;
   });
+}
+
+// The reals JSON has no number for, as the data API names them.
+const NON_FINITE = { Infinity: Infinity, '-Infinity': -Infinity, NaN: NaN };
+
+/** A value as the data API writes it, as JavaScript holds it: a BLOB,
+ *  {"base64": ...}, as a Buffer; a real JSON has no number for,
+ *  {"real": "Infinity"}, as the Number; an integer beyond Number's safe
+ *  range is already a BigInt (parseJSON). */
+function sqlValue(value) {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const keys = Object.keys(value);
+    if (keys.length === 1 && keys[0] === 'base64' && typeof value.base64 === 'string') return Buffer.from(value.base64, 'base64');
+    if (keys.length === 1 && keys[0] === 'real' && value.real in NON_FINITE) return NON_FINITE[value.real];
+  }
+  return value;
+}
+
+/** A row the data API answers ({values: {...}}) with its values as
+ *  JavaScript holds them. */
+function withSQLValues(row) {
+  if (row && typeof row.values === 'object' && row.values !== null) {
+    return { ...row, values: Object.fromEntries(Object.entries(row.values).map(([k, v]) => [k, sqlValue(v)])) };
+  }
+  return row;
 }
 
 class APIError extends Error {
@@ -306,8 +341,11 @@ class LocalitasClient {
     return this._do('GET', `/apps/data/api/databases/${esc(dbId)}/tables`);
   }
 
+  // A row's values, and SQL's arguments and answers, are as JavaScript holds
+  // them: a Number, a BigInt beyond 2^53, a string, a Buffer (a BLOB), null.
+
   async insertRow(dbId, tableId, values) {
-    return this._do('POST', `/apps/data/api/databases/${esc(dbId)}/tables/${esc(tableId)}/rows`, { values });
+    return withSQLValues(await this._do('POST', `/apps/data/api/databases/${esc(dbId)}/tables/${esc(tableId)}/rows`, { values }));
   }
 
   async updateRow(dbId, tableId, rowId, values) {
@@ -319,11 +357,12 @@ class LocalitasClient {
   }
 
   async listRows(dbId, tableId, limit = 100, offset = 0) {
-    return this._do('GET', `/apps/data/api/databases/${esc(dbId)}/tables/${esc(tableId)}/rows?limit=${limit}&offset=${offset}`);
+    const rows = await this._do('GET', `/apps/data/api/databases/${esc(dbId)}/tables/${esc(tableId)}/rows?limit=${limit}&offset=${offset}`);
+    return (rows || []).map(withSQLValues);
   }
 
   async getRow(dbId, tableId, rowId) {
-    return this._do('GET', `/apps/data/api/databases/${esc(dbId)}/tables/${esc(tableId)}/rows/${esc(rowId)}`);
+    return withSQLValues(await this._do('GET', `/apps/data/api/databases/${esc(dbId)}/tables/${esc(tableId)}/rows/${esc(rowId)}`));
   }
 
   // ── Raw SQL ────────────────────────────────────────────────
@@ -332,8 +371,12 @@ class LocalitasClient {
     return this._do('POST', `/apps/data/api/databases/${esc(dbId)}/exec`, { sql, args });
   }
 
+  /** A read: {columns, types (each column's declared type), rows}, each
+   *  value as JavaScript holds it. */
   async sqlQuery(dbId, sql, ...args) {
-    return this._do('POST', `/apps/data/api/databases/${esc(dbId)}/query`, { sql, args });
+    const result = await this._do('POST', `/apps/data/api/databases/${esc(dbId)}/query`, { sql, args });
+    if (result && Array.isArray(result.rows)) result.rows = result.rows.map((row) => row.map(sqlValue));
+    return result;
   }
 
   /**
