@@ -2,7 +2,7 @@
 // shape: data endpoints wrap their payload as {"error":"","result":...},
 // misses are 404s carrying that envelope, an unknown cache is a plain-text
 // 404, and create/delete cache answer unwrapped JSON.
-const { LocalitasClient, APIError } = require('../src/index');
+const { LocalitasClient, APIError, InvalidCacheKeyError, NotTextError } = require('../src/index');
 const http = require('http');
 const { describe, it, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert');
@@ -46,6 +46,27 @@ describe('cache client', () => {
   const last = () => calls[calls.length - 1];
   const rejectsWith = (promise, status) =>
     assert.rejects(promise, (e) => e instanceof APIError && e.statusCode === status);
+
+  it('refuses the keys "." and ".." and values that are not text before sending', async () => {
+    const c = client.cache('test');
+    const keyCalls = {
+      get: (k) => c.get(k), getConsistent: (k) => c.getConsistent(k), ttl: (k) => c.ttl(k),
+      set: (k) => c.set(k, 'v'), del: (k) => c.del(k), incr: (k) => c.incr(k),
+      incrWithTTL: (k) => c.incrWithTTL(k), expire: (k) => c.expire(k, 60),
+      setNX: (k) => c.setNX(k, 'v'), getSet: (k) => c.getSet(k, 'v'),
+    };
+    for (const key of ['.', '..']) {
+      for (const [name, call] of Object.entries(keyCalls)) {
+        await assert.rejects(call(key), InvalidCacheKeyError, `${name}(${key})`);
+      }
+    }
+    for (const value of [Buffer.from([0xff]), new Uint8Array([1]), '\ud800', 'a\udc00b']) {
+      for (const name of ['set', 'setNX', 'getSet']) {
+        await assert.rejects(c[name]('k', value), NotTextError, `${name} of ${JSON.stringify(value)}`);
+      }
+    }
+    assert.deepStrictEqual(calls, []);
+  });
 
   it('kv methods unwrap the result', async () => {
     const stats = { name: 'test', hits: 1, misses: 1, sets: 3, deletes: 0, evictions: 0, key_count: 3, hit_rate: 50 };

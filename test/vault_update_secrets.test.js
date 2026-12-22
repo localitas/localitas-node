@@ -1,4 +1,4 @@
-const { LocalitasClient } = require('../src/index');
+const { LocalitasClient, NotTextError } = require('../src/index');
 const http = require('http');
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert');
@@ -30,5 +30,17 @@ describe('vaultUpdateSecrets', () => {
     await new LocalitasClient(baseUrl).withToken('lt_job').vaultUpdateSecrets('cred-1', { refresh_token: 'rotated' });
     assert.strictEqual(seen.line, 'PUT /apps/vault/api/credentials/cred-1/secrets');
     assert.deepStrictEqual(seen.body, { data: { refresh_token: 'rotated' } });
+  });
+
+  it('refuses secrets that are not text before sending', async () => {
+    seen = undefined;
+    const c = new LocalitasClient(baseUrl).withToken('lt_job');
+    for (const data of [{ key: Buffer.from([0xff]) }, { key: '\ud800' }, { '\udc00': 'v' }, { key: 'a\udfffb' }]) {
+      await assert.rejects(c.vaultCreateCredential('n', { data }), NotTextError);
+      await assert.rejects(c.vaultUpdateCredential('cred-1', 'n', { data }), NotTextError);
+      await assert.rejects(c.vaultUpdateSecrets('cred-1', data), NotTextError);
+    }
+    await assert.rejects(c.vaultCreateCredential('n\ud800', { data: { k: 'v' } }), NotTextError);
+    assert.strictEqual(seen, undefined, 'a refused call reached core');
   });
 });

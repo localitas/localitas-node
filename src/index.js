@@ -564,13 +564,19 @@ class LocalitasClient {
     return this._do('GET', `/apps/vault/api/credentials/${esc(publicId)}/secrets`);
   }
 
+  /**
+   * Create a credential holding the secrets data, which are text: bytes, or
+   * a string holding a lone surrogate, reject with NotTextError.
+   */
   async vaultCreateCredential(name, { url = '', keychainSync = false, data = {} } = {}) {
+    credentialText(name, url, data);
     return this._do('POST', '/apps/vault/api/credentials', {
       name, url, keychain_sync: keychainSync, data,
     });
   }
 
   async vaultUpdateCredential(publicId, name, { url = '', keychainSync = false, data = {} } = {}) {
+    credentialText(name, url, data);
     return this._do('PUT', `/apps/vault/api/credentials/${esc(publicId)}`, {
       name, url, keychain_sync: keychainSync, data,
     });
@@ -580,9 +586,11 @@ class LocalitasClient {
    * Replace credential publicId's secret data, keeping its name and
    * address: what a job writes for a token that rotates. A person needs
    * write on it; a job needs both sides: its owner shares it with
-   * Localitas at write, and a role opens it to the job at write.
+   * Localitas at write, and a role opens it to the job at write. The
+   * secrets are text (NotTextError).
    */
   async vaultUpdateSecrets(publicId, data) {
+    credentialText('', '', data);
     return this._do('PUT', `/apps/vault/api/credentials/${esc(publicId)}/secrets`, { data });
   }
 
@@ -834,6 +842,66 @@ function esc(s) {
 }
 
 /**
+ * A cache key refused before it is sent: "." and ".." are a URL's dot
+ * segments, which clients and servers resolve away (RFC 3986 §5.2.4; fetch
+ * resolves "%2E" too), so a request for them reaches another key. Core
+ * answers 400 for them; Google Cloud Storage forbids the object names "."
+ * and ".." alike.
+ */
+class InvalidCacheKeyError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'InvalidCacheKeyError';
+  }
+}
+
+/**
+ * A value refused before it is sent: a store of text (a vault secret, a
+ * cache value) was given bytes, or a string holding a lone surrogate, which
+ * is no Unicode text and would read back as U+FFFD. Core answers 400 for
+ * one that arrives. Keep bytes as text: base64 or hex them.
+ */
+class NotTextError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'NotTextError';
+  }
+}
+
+/** key escaped for a cache path; "." and ".." throw InvalidCacheKeyError. */
+function cacheKey(key) {
+  if (key === '.' || key === '..') {
+    throw new InvalidCacheKeyError(`a cache key cannot be "." or "..": ${JSON.stringify(key)}`);
+  }
+  return esc(key);
+}
+
+/** value, or NotTextError when it is bytes or a string that is not text. */
+function text(what, value) {
+  if (value instanceof Uint8Array || value instanceof ArrayBuffer) {
+    throw new NotTextError(`${what} is bytes, not text: base64 or hex them`);
+  }
+  if (typeof value === 'string' && !value.isWellFormed()) {
+    throw new NotTextError(`${what} holds a lone surrogate, not text`);
+  }
+  return value;
+}
+
+/**
+ * Throws NotTextError unless the credential's name, URL and secrets are
+ * text: vault secrets are text, as HashiCorp Vault's KV values are JSON
+ * strings.
+ */
+function credentialText(name, url, data) {
+  text("the credential's name", name);
+  text("the credential's URL", url);
+  for (const [k, v] of Object.entries(data || {})) {
+    text("a secret's key", k);
+    text(`the secret ${JSON.stringify(k)}`, v);
+  }
+}
+
+/**
  * A 404 the cache answered for an absent key, member or element. An unknown
  * cache is a plain-text 404 and is not a miss.
  */
@@ -949,7 +1017,7 @@ class CacheRef {
 
   /** Get a key's value. Returns null on miss. */
   async get(key) {
-    return this._get(`${this._base}/keys/${esc(key)}`);
+    return this._get(`${this._base}/keys/${cacheKey(key)}`);
   }
 
   /**
@@ -959,7 +1027,7 @@ class CacheRef {
    * stale value is wrong, such as a count of failed logons.
    */
   async getConsistent(key) {
-    return this._get(`${this._base}/keys/${esc(key)}?consistent=true`);
+    return this._get(`${this._base}/keys/${cacheKey(key)}?consistent=true`);
   }
 
   /** @private */
@@ -973,9 +1041,13 @@ class CacheRef {
     }
   }
 
-  /** Set a key with optional TTL in seconds. */
+  /**
+   * Set a key with optional TTL in seconds. The value is text: bytes, or a
+   * string holding a lone surrogate, reject with NotTextError.
+   */
   async set(key, value, ttl = 0) {
-    return this._client._cacheDo('PUT', `${this._base}/keys/${esc(key)}`, { value, ttl });
+    const path = `${this._base}/keys/${cacheKey(key)}`;
+    return this._client._cacheDo('PUT', path, { value: text(`the value of cache key ${JSON.stringify(key)}`, value), ttl });
   }
 
   /**
@@ -984,7 +1056,7 @@ class CacheRef {
    */
   async ttl(key) {
     try {
-      const r = await this._client._cacheDo('GET', `${this._base}/keys/${esc(key)}`);
+      const r = await this._client._cacheDo('GET', `${this._base}/keys/${cacheKey(key)}`);
       return r?.ttl_remaining ?? 0;
     } catch (e) {
       if (isMiss(e)) return -2;
@@ -998,7 +1070,7 @@ class CacheRef {
    */
   async expire(key, ttl) {
     try {
-      await this._client._cacheDo('POST', `${this._base}/keys/expire/${esc(key)}`, { ttl });
+      await this._client._cacheDo('POST', `${this._base}/keys/expire/${cacheKey(key)}`, { ttl });
       return true;
     } catch (e) {
       if (isMiss(e)) return false;
@@ -1008,30 +1080,32 @@ class CacheRef {
 
   /** Atomically set a key and return its old value, or null if it had none. */
   async getSet(key, value, ttl = 0) {
-    const r = await this._client._cacheDo('POST', `${this._base}/keys/getset/${esc(key)}`, { value, ttl });
+    const path = `${this._base}/keys/getset/${cacheKey(key)}`;
+    const r = await this._client._cacheDo('POST', path, { value: text(`the value of cache key ${JSON.stringify(key)}`, value), ttl });
     return r?.had_old ? r.old_value : null;
   }
 
   /** Delete a key. */
   async del(key) {
-    return this._client._cacheDo('DELETE', `${this._base}/keys/${esc(key)}`);
+    return this._client._cacheDo('DELETE', `${this._base}/keys/${cacheKey(key)}`);
   }
 
   /** Atomically increment. Creates with delta if missing. */
   async incr(key, delta = 1) {
-    const r = await this._client._cacheDo('POST', `${this._base}/keys/incr/${esc(key)}`, { delta });
+    const r = await this._client._cacheDo('POST', `${this._base}/keys/incr/${cacheKey(key)}`, { delta });
     return r?.value ?? 0;
   }
 
   /** Atomic increment + set TTL only on first call. For rate limiting. */
   async incrWithTTL(key, delta = 1, ttl = 60) {
-    const r = await this._client._cacheDo('POST', `${this._base}/keys/incrttl/${esc(key)}`, { delta, ttl });
+    const r = await this._client._cacheDo('POST', `${this._base}/keys/incrttl/${cacheKey(key)}`, { delta, ttl });
     return r?.value ?? 0;
   }
 
   /** Set only if key doesn't exist. Returns true if set. For distributed locks. */
   async setNX(key, value, ttl = 0) {
-    const r = await this._client._cacheDo('POST', `${this._base}/keys/setnx/${esc(key)}`, { value, ttl });
+    const path = `${this._base}/keys/setnx/${cacheKey(key)}`;
+    const r = await this._client._cacheDo('POST', path, { value: text(`the value of cache key ${JSON.stringify(key)}`, value), ttl });
     return r?.acquired ?? false;
   }
 
@@ -1631,7 +1705,7 @@ const automation = require('./automation');
 module.exports = {
   LocalitasClient, Database, CacheRef, ListRef, SetRef, HashRef, SortedSetRef,
   QueueRef, StackRef, PubSubRef, PubSubWS, AutomationClient, APIError, isRefused, Announcement, defaultToken,
-  AppRef, ConfigError, cacheSocketUrl, coreUrlFromEnv,
+  AppRef, ConfigError, InvalidCacheKeyError, NotTextError, cacheSocketUrl, coreUrlFromEnv,
   AUTOMATION_RUN_ID_HEADER, IDEMPOTENCY_KEY_HEADER, PHASE_RAFT_READY, PHASE_SERVING, PHASE_READY,
   ...automation,
   Migrator: migrator.Migrator,
