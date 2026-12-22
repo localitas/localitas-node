@@ -239,7 +239,7 @@ describe('typed values', () => {
   });
 
   // SQLite keeps -0.0 in a column without affinity (a REAL column stores it
-  // as 0); core writes it as JSON -0.
+  // as 0); core writes it as JSON -0.0.
   it('negative zero keeps its sign', async () => {
     await ctx.n2.sqlExec(ctx.db, 'INSERT INTO vals (id, x) VALUES (?, ?)', 1, -0);
     const [[value, kind]] = (await ctx.n1.sqlQuery(ctx.db, 'SELECT x, typeof(x) FROM vals')).rows;
@@ -263,18 +263,45 @@ describe('typed values', () => {
     assert.deepStrictEqual(rows, BLOBS.map((v) => [v.toString('hex').toUpperCase(), v.length, 'blob']));
   });
 
-  // CORE BUG, open: the row routes answer a BLOB as the text it holds
-  // (apps/data/blob_values_test.go:13), /query answers its bytes as base64
-  // (sql_routes.go:266-283, encoding/json of []byte), so one value reads two
-  // ways and a BLOB on /query cannot be told from TEXT.
-  it('core bug: a blob reads the same through /query and the row route', async () => {
+  // A BLOB reads back as a Buffer of its bytes through /query and the row
+  // routes alike, never as text: a TEXT holding its base64 reads back as
+  // that text.
+  it('a blob reads the same through /query and the row route', async () => {
     await ctx.n2.sqlExec(ctx.db, 'INSERT INTO vals (id, b, t) VALUES (?, CAST(? AS BLOB), ?)', 1, 'a<b>', 'YTxiPg==');
     const table = (await ctx.n1.listTables(ctx.db)).find((t) => t.name === 'vals').id;
     const byRow = (await ctx.n1.getRow(ctx.db, table, '1')).values.b;
     const [[byQuery, text]] = (await ctx.n1.sqlQuery(ctx.db, 'SELECT b, t FROM vals')).rows;
-    assert.strictEqual(byRow, 'a<b>');
-    assert.notStrictEqual(byQuery, text, 'a BLOB and a TEXT read back the same');
-    assert.strictEqual(byQuery, byRow);
+    assert.deepStrictEqual(byRow, Buffer.from('a<b>'));
+    assert.strictEqual(text, 'YTxiPg==');
+    assert.ok(Buffer.isBuffer(byQuery), `a BLOB read back as ${typeof byQuery}`);
+    assert.deepStrictEqual(byQuery, byRow);
+  });
+
+  // A Buffer or Uint8Array sent as an argument, through a transaction or a
+  // row's values, is stored as a BLOB with every byte and reads back as a
+  // Buffer through the other node.
+  it('bytes bind as a blob and read back as a Buffer', async () => {
+    await ctx.n2.sqlExec(ctx.db, 'INSERT INTO vals (id, b) VALUES (?, ?)', 0, BLOBS[0]);
+    await ctx.n2.sqlTransaction(ctx.db, BLOBS.slice(1).map((v, n) => ({ sql: 'INSERT INTO vals (id, b) VALUES (?, ?)', args: [n + 1, new Uint8Array(v)] })));
+    const table = (await ctx.n1.listTables(ctx.db)).find((t) => t.name === 'vals').id;
+    const reversed = Buffer.from([...Array(256).keys()].reverse());
+    await ctx.n2.insertRow(ctx.db, table, { id: 100, b: reversed });
+    const rows = (await ctx.n1.sqlQuery(ctx.db, 'SELECT b, typeof(b), hex(b) FROM vals ORDER BY id')).rows;
+    assert.deepStrictEqual(rows, [...BLOBS, reversed].map((v) => [v, 'blob', v.toString('hex').toUpperCase()]));
+    assert.deepStrictEqual((await ctx.n1.getRow(ctx.db, table, '100')).values.b, reversed);
+  });
+
+  // 1e999 is +Inf to SQLite; it reads back as the Number, while an infinity
+  // sent as an argument is refused and stores nothing (JSON.stringify would
+  // have sent null, binding NULL).
+  it('an infinity SQL stores reads back as the Number', async () => {
+    await ctx.n2.sqlExec(ctx.db, 'INSERT INTO vals (id, f) VALUES (1, 1e999), (2, -1e999)');
+    const rows = (await ctx.n1.sqlQuery(ctx.db, 'SELECT f, typeof(f) FROM vals ORDER BY id')).rows;
+    assert.deepStrictEqual(rows, [[Infinity, 'real'], [-Infinity, 'real']]);
+    for (const bad of [Infinity, -Infinity, NaN]) {
+      await assert.rejects(ctx.n2.sqlExec(ctx.db, 'INSERT INTO vals (id, f) VALUES (?, ?)', 3, bad), (e) => e instanceof APIError && e.statusCode === 400);
+    }
+    assert.deepStrictEqual((await ctx.n1.sqlQuery(ctx.db, 'SELECT count(*) FROM vals')).rows, [[2]]);
   });
 });
 
@@ -344,12 +371,9 @@ describe('cluster settings integrity', () => {
     assert.strictEqual((await n2.clusterSetting(SETTING)).set, false);
   });
 
-  // CORE BUG, open: an unset core.supervise.check_interval runs 10s
-  // (config.SuperviseConfig.Interval, internal/config/config.go:381), but
-  // /api/cluster/settings answers the raw zero field as running, "0s"
-  // (settings/keys.go:109, durationKey.Value), a value the key's own check
-  // (least 1s) refuses.
-  it('core bug: an unset key reports the value the node runs', async () => {
+  // An unset core.supervise.check_interval runs 10s, and that is what
+  // /api/cluster/settings answers as running, never the raw zero field.
+  it('an unset key reports the value the node runs', async () => {
     const got = await n1.clusterSetting('core.supervise.check_interval');
     assert.strictEqual(got.set, false);
     assert.strictEqual(got.running, '10s');
