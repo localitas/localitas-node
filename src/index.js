@@ -34,6 +34,29 @@ const RUN_WAIT_HOLD_S = 25;
 const REDIAL_FIRST_MS = 100;
 const REDIAL_MAX_MS = 5000;
 
+// Core's JSON carries SQLite's 64-bit integers and its floats exactly; a
+// Number holds neither every int64 nor, through JSON.stringify, -0. An
+// integer beyond Number's safe range is read as a BigInt, from the text core
+// wrote (JSON.parse source text access), and a BigInt is written as the
+// integer it is; -0 is written -0.0, which core binds as a float.
+const INTEGER_LITERAL = /^-?\d+$/;
+
+function parseJSON(text) {
+  return JSON.parse(text, (key, value, context) => (
+    typeof value === 'number' && !Number.isSafeInteger(value) && context && INTEGER_LITERAL.test(context.source)
+      ? BigInt(context.source)
+      : value
+  ));
+}
+
+function stringifyJSON(body) {
+  return JSON.stringify(body, (key, value) => {
+    if (typeof value === 'bigint') return JSON.rawJSON(value.toString());
+    if (Object.is(value, -0)) return JSON.rawJSON('-0.0');
+    return value;
+  });
+}
+
 class APIError extends Error {
   constructor(method, path, statusCode, body) {
     super(`${method} ${path}: ${statusCode} ${body}`);
@@ -672,7 +695,7 @@ class LocalitasClient {
     }
     if (body !== null) {
       opts.headers['Content-Type'] = 'application/json';
-      opts.body = JSON.stringify(body);
+      opts.body = stringifyJSON(body);
     }
 
     const resp = await fetch(url, opts);
@@ -682,7 +705,7 @@ class LocalitasClient {
       throw new APIError(method, path, resp.status, text);
     }
 
-    return text ? JSON.parse(text) : null;
+    return text ? parseJSON(text) : null;
   }
 
   /** Call a cache data endpoint and return the result of core's envelope. */
