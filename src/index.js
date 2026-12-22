@@ -34,6 +34,64 @@ const RUN_WAIT_HOLD_S = 25;
 const REDIAL_FIRST_MS = 100;
 const REDIAL_MAX_MS = 5000;
 
+// Core's JSON carries SQLite's 64-bit integers and its floats exactly; a
+// Number holds neither every int64 nor, through JSON.stringify, -0. An
+// integer beyond Number's safe range is read as a BigInt, from the text core
+// wrote (JSON.parse source text access), and a BigInt is written as the
+// integer it is; -0 is written -0.0, which core binds as a float.
+const INTEGER_LITERAL = /^-?\d+$/;
+
+function parseJSON(text) {
+  return JSON.parse(text, (key, value, context) => (
+    typeof value === 'number' && !Number.isSafeInteger(value) && context && INTEGER_LITERAL.test(context.source)
+      ? BigInt(context.source)
+      : value
+  ));
+}
+
+// A Buffer or Uint8Array is written as a BLOB, {"base64": ...}, as the data
+// API binds and answers one, and a number JSON has none for (an infinity,
+// NaN) as {"real": "Infinity"}, which core refuses as an argument where
+// JSON.stringify would write null and so bind NULL. The replacer reads the
+// holder's own value: JSON.stringify hands it a Buffer's toJSON.
+function stringifyJSON(body) {
+  return JSON.stringify(body, function replace(key, value) {
+    const raw = this[key];
+    if (raw instanceof Uint8Array) return { base64: Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('base64') };
+    if (typeof value === 'bigint') return JSON.rawJSON(value.toString());
+    if (Object.is(value, -0)) return JSON.rawJSON('-0.0');
+    if (typeof value === 'number' && !Number.isFinite(value)) {
+      return { real: Number.isNaN(value) ? 'NaN' : (value > 0 ? 'Infinity' : '-Infinity') };
+    }
+    return value;
+  });
+}
+
+// The reals JSON has no number for, as the data API names them.
+const NON_FINITE = { Infinity: Infinity, '-Infinity': -Infinity, NaN: NaN };
+
+/** A value as the data API writes it, as JavaScript holds it: a BLOB,
+ *  {"base64": ...}, as a Buffer; a real JSON has no number for,
+ *  {"real": "Infinity"}, as the Number; an integer beyond Number's safe
+ *  range is already a BigInt (parseJSON). */
+function sqlValue(value) {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const keys = Object.keys(value);
+    if (keys.length === 1 && keys[0] === 'base64' && typeof value.base64 === 'string') return Buffer.from(value.base64, 'base64');
+    if (keys.length === 1 && keys[0] === 'real' && value.real in NON_FINITE) return NON_FINITE[value.real];
+  }
+  return value;
+}
+
+/** A row the data API answers ({values: {...}}) with its values as
+ *  JavaScript holds them. */
+function withSQLValues(row) {
+  if (row && typeof row.values === 'object' && row.values !== null) {
+    return { ...row, values: Object.fromEntries(Object.entries(row.values).map(([k, v]) => [k, sqlValue(v)])) };
+  }
+  return row;
+}
+
 class APIError extends Error {
   constructor(method, path, statusCode, body) {
     super(`${method} ${path}: ${statusCode} ${body}`);
@@ -283,8 +341,11 @@ class LocalitasClient {
     return this._do('GET', `/apps/data/api/databases/${esc(dbId)}/tables`);
   }
 
+  // A row's values, and SQL's arguments and answers, are as JavaScript holds
+  // them: a Number, a BigInt beyond 2^53, a string, a Buffer (a BLOB), null.
+
   async insertRow(dbId, tableId, values) {
-    return this._do('POST', `/apps/data/api/databases/${esc(dbId)}/tables/${esc(tableId)}/rows`, { values });
+    return withSQLValues(await this._do('POST', `/apps/data/api/databases/${esc(dbId)}/tables/${esc(tableId)}/rows`, { values }));
   }
 
   async updateRow(dbId, tableId, rowId, values) {
@@ -296,11 +357,12 @@ class LocalitasClient {
   }
 
   async listRows(dbId, tableId, limit = 100, offset = 0) {
-    return this._do('GET', `/apps/data/api/databases/${esc(dbId)}/tables/${esc(tableId)}/rows?limit=${limit}&offset=${offset}`);
+    const rows = await this._do('GET', `/apps/data/api/databases/${esc(dbId)}/tables/${esc(tableId)}/rows?limit=${limit}&offset=${offset}`);
+    return (rows || []).map(withSQLValues);
   }
 
   async getRow(dbId, tableId, rowId) {
-    return this._do('GET', `/apps/data/api/databases/${esc(dbId)}/tables/${esc(tableId)}/rows/${esc(rowId)}`);
+    return withSQLValues(await this._do('GET', `/apps/data/api/databases/${esc(dbId)}/tables/${esc(tableId)}/rows/${esc(rowId)}`));
   }
 
   // ── Raw SQL ────────────────────────────────────────────────
@@ -309,8 +371,12 @@ class LocalitasClient {
     return this._do('POST', `/apps/data/api/databases/${esc(dbId)}/exec`, { sql, args });
   }
 
+  /** A read: {columns, types (each column's declared type), rows}, each
+   *  value as JavaScript holds it. */
   async sqlQuery(dbId, sql, ...args) {
-    return this._do('POST', `/apps/data/api/databases/${esc(dbId)}/query`, { sql, args });
+    const result = await this._do('POST', `/apps/data/api/databases/${esc(dbId)}/query`, { sql, args });
+    if (result && Array.isArray(result.rows)) result.rows = result.rows.map((row) => row.map(sqlValue));
+    return result;
   }
 
   /**
@@ -564,13 +630,19 @@ class LocalitasClient {
     return this._do('GET', `/apps/vault/api/credentials/${esc(publicId)}/secrets`);
   }
 
+  /**
+   * Create a credential holding the secrets data, which are text: bytes, or
+   * a string holding a lone surrogate, reject with NotTextError.
+   */
   async vaultCreateCredential(name, { url = '', keychainSync = false, data = {} } = {}) {
+    credentialText(name, url, data);
     return this._do('POST', '/apps/vault/api/credentials', {
       name, url, keychain_sync: keychainSync, data,
     });
   }
 
   async vaultUpdateCredential(publicId, name, { url = '', keychainSync = false, data = {} } = {}) {
+    credentialText(name, url, data);
     return this._do('PUT', `/apps/vault/api/credentials/${esc(publicId)}`, {
       name, url, keychain_sync: keychainSync, data,
     });
@@ -580,9 +652,11 @@ class LocalitasClient {
    * Replace credential publicId's secret data, keeping its name and
    * address: what a job writes for a token that rotates. A person needs
    * write on it; a job needs both sides: its owner shares it with
-   * Localitas at write, and a role opens it to the job at write.
+   * Localitas at write, and a role opens it to the job at write. The
+   * secrets are text (NotTextError).
    */
   async vaultUpdateSecrets(publicId, data) {
+    credentialText('', '', data);
     return this._do('PUT', `/apps/vault/api/credentials/${esc(publicId)}/secrets`, { data });
   }
 
@@ -629,7 +703,7 @@ class LocalitasClient {
 
   /** Create a named in-memory cache. */
   async createCache(name) {
-    return this._do('POST', '/apps/cache/api/caches', { name });
+    return this._do('POST', '/apps/cache/api/caches', { name: text("a cache's name", name) });
   }
 
   /** List all named caches. */
@@ -672,7 +746,7 @@ class LocalitasClient {
     }
     if (body !== null) {
       opts.headers['Content-Type'] = 'application/json';
-      opts.body = JSON.stringify(body);
+      opts.body = stringifyJSON(body);
     }
 
     const resp = await fetch(url, opts);
@@ -682,11 +756,17 @@ class LocalitasClient {
       throw new APIError(method, path, resp.status, text);
     }
 
-    return text ? JSON.parse(text) : null;
+    return text ? parseJSON(text) : null;
   }
 
-  /** Call a cache data endpoint and return the result of core's envelope. */
+  /**
+   * Call a cache data endpoint and return the result of core's envelope.
+   * Every string the cache is given is text: a body holding bytes, or a
+   * string with a lone surrogate, rejects with NotTextError before it is
+   * sent.
+   */
   async _cacheDo(method, path, body = null) {
+    texts("a cache's string", body);
     const r = await this._do(method, path, body);
     if (r === null || typeof r !== 'object' || !('result' in r)) {
       throw new Error(`${method} ${path}: response has no result envelope: ${JSON.stringify(r)}`);
@@ -834,6 +914,85 @@ function esc(s) {
 }
 
 /**
+ * A cache key refused before it is sent: "." and ".." are a URL's dot
+ * segments, which clients and servers resolve away (RFC 3986 §5.2.4; fetch
+ * resolves "%2E" too), so a request for them reaches another key. Core
+ * answers 400 for them; Google Cloud Storage forbids the object names "."
+ * and ".." alike.
+ */
+class InvalidCacheKeyError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'InvalidCacheKeyError';
+  }
+}
+
+/**
+ * A value refused before it is sent: a store of text (a vault secret, a
+ * cache value) was given bytes, or a string holding a lone surrogate, which
+ * is no Unicode text and would read back as U+FFFD. Core answers 400 for
+ * one that arrives. Keep bytes as text: base64 or hex them.
+ */
+class NotTextError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'NotTextError';
+  }
+}
+
+/** key escaped for a cache path; "." and ".." throw InvalidCacheKeyError. */
+function cacheKey(key) {
+  if (key === '.' || key === '..') {
+    throw new InvalidCacheKeyError(`a cache key cannot be "." or "..": ${JSON.stringify(key)}`);
+  }
+  return esc(key);
+}
+
+/** value, or NotTextError when it is bytes or a string that is not text. */
+function text(what, value) {
+  if (value instanceof Uint8Array || value instanceof ArrayBuffer) {
+    throw new NotTextError(`${what} is bytes, not text: base64 or hex them`);
+  }
+  if (typeof value === 'string' && !value.isWellFormed()) {
+    throw new NotTextError(`${what} holds a lone surrogate, not text`);
+  }
+  return value;
+}
+
+/**
+ * Throws NotTextError unless every string in value (a JSON body: objects,
+ * arrays, their keys and their items) is text.
+ */
+function texts(what, value) {
+  if (value instanceof Uint8Array || value instanceof ArrayBuffer) {
+    text(what, value);
+  } else if (Array.isArray(value)) {
+    for (const v of value) texts(what, v);
+  } else if (value !== null && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value)) {
+      text(what, k);
+      texts(what, v);
+    }
+  } else {
+    text(what, value);
+  }
+}
+
+/**
+ * Throws NotTextError unless the credential's name, URL and secrets are
+ * text: vault secrets are text, as HashiCorp Vault's KV values are JSON
+ * strings.
+ */
+function credentialText(name, url, data) {
+  text("the credential's name", name);
+  text("the credential's URL", url);
+  for (const [k, v] of Object.entries(data || {})) {
+    text("a secret's key", k);
+    text(`the secret ${JSON.stringify(k)}`, v);
+  }
+}
+
+/**
  * A 404 the cache answered for an absent key, member or element. An unknown
  * cache is a plain-text 404 and is not a miss.
  */
@@ -949,7 +1108,7 @@ class CacheRef {
 
   /** Get a key's value. Returns null on miss. */
   async get(key) {
-    return this._get(`${this._base}/keys/${esc(key)}`);
+    return this._get(`${this._base}/keys/${cacheKey(key)}`);
   }
 
   /**
@@ -959,7 +1118,7 @@ class CacheRef {
    * stale value is wrong, such as a count of failed logons.
    */
   async getConsistent(key) {
-    return this._get(`${this._base}/keys/${esc(key)}?consistent=true`);
+    return this._get(`${this._base}/keys/${cacheKey(key)}?consistent=true`);
   }
 
   /** @private */
@@ -973,9 +1132,13 @@ class CacheRef {
     }
   }
 
-  /** Set a key with optional TTL in seconds. */
+  /**
+   * Set a key with optional TTL in seconds. The value is text: bytes, or a
+   * string holding a lone surrogate, reject with NotTextError.
+   */
   async set(key, value, ttl = 0) {
-    return this._client._cacheDo('PUT', `${this._base}/keys/${esc(key)}`, { value, ttl });
+    const path = `${this._base}/keys/${cacheKey(key)}`;
+    return this._client._cacheDo('PUT', path, { value: text(`the value of cache key ${JSON.stringify(key)}`, value), ttl });
   }
 
   /**
@@ -984,7 +1147,7 @@ class CacheRef {
    */
   async ttl(key) {
     try {
-      const r = await this._client._cacheDo('GET', `${this._base}/keys/${esc(key)}`);
+      const r = await this._client._cacheDo('GET', `${this._base}/keys/${cacheKey(key)}`);
       return r?.ttl_remaining ?? 0;
     } catch (e) {
       if (isMiss(e)) return -2;
@@ -998,7 +1161,7 @@ class CacheRef {
    */
   async expire(key, ttl) {
     try {
-      await this._client._cacheDo('POST', `${this._base}/keys/expire/${esc(key)}`, { ttl });
+      await this._client._cacheDo('POST', `${this._base}/keys/expire/${cacheKey(key)}`, { ttl });
       return true;
     } catch (e) {
       if (isMiss(e)) return false;
@@ -1008,30 +1171,32 @@ class CacheRef {
 
   /** Atomically set a key and return its old value, or null if it had none. */
   async getSet(key, value, ttl = 0) {
-    const r = await this._client._cacheDo('POST', `${this._base}/keys/getset/${esc(key)}`, { value, ttl });
+    const path = `${this._base}/keys/getset/${cacheKey(key)}`;
+    const r = await this._client._cacheDo('POST', path, { value: text(`the value of cache key ${JSON.stringify(key)}`, value), ttl });
     return r?.had_old ? r.old_value : null;
   }
 
   /** Delete a key. */
   async del(key) {
-    return this._client._cacheDo('DELETE', `${this._base}/keys/${esc(key)}`);
+    return this._client._cacheDo('DELETE', `${this._base}/keys/${cacheKey(key)}`);
   }
 
   /** Atomically increment. Creates with delta if missing. */
   async incr(key, delta = 1) {
-    const r = await this._client._cacheDo('POST', `${this._base}/keys/incr/${esc(key)}`, { delta });
+    const r = await this._client._cacheDo('POST', `${this._base}/keys/incr/${cacheKey(key)}`, { delta });
     return r?.value ?? 0;
   }
 
   /** Atomic increment + set TTL only on first call. For rate limiting. */
   async incrWithTTL(key, delta = 1, ttl = 60) {
-    const r = await this._client._cacheDo('POST', `${this._base}/keys/incrttl/${esc(key)}`, { delta, ttl });
+    const r = await this._client._cacheDo('POST', `${this._base}/keys/incrttl/${cacheKey(key)}`, { delta, ttl });
     return r?.value ?? 0;
   }
 
   /** Set only if key doesn't exist. Returns true if set. For distributed locks. */
   async setNX(key, value, ttl = 0) {
-    const r = await this._client._cacheDo('POST', `${this._base}/keys/setnx/${esc(key)}`, { value, ttl });
+    const path = `${this._base}/keys/setnx/${cacheKey(key)}`;
+    const r = await this._client._cacheDo('POST', path, { value: text(`the value of cache key ${JSON.stringify(key)}`, value), ttl });
     return r?.acquired ?? false;
   }
 
@@ -1471,6 +1636,7 @@ class PubSubWS {
    * @param {number} [opts.maxAgeSeconds] - Auto-expire messages older than this many seconds.
    */
   publish(channel, value, opts = {}) {
+    texts('a message', [channel, value]);
     const msg = { action: 'publish', channel, value };
     if (opts.maxSize) msg.max_size = opts.maxSize;
     if (opts.maxAgeSeconds) msg.max_age_seconds = opts.maxAgeSeconds;
@@ -1631,7 +1797,7 @@ const automation = require('./automation');
 module.exports = {
   LocalitasClient, Database, CacheRef, ListRef, SetRef, HashRef, SortedSetRef,
   QueueRef, StackRef, PubSubRef, PubSubWS, AutomationClient, APIError, isRefused, Announcement, defaultToken,
-  AppRef, ConfigError, cacheSocketUrl, coreUrlFromEnv,
+  AppRef, ConfigError, InvalidCacheKeyError, NotTextError, cacheSocketUrl, coreUrlFromEnv,
   AUTOMATION_RUN_ID_HEADER, IDEMPOTENCY_KEY_HEADER, PHASE_RAFT_READY, PHASE_SERVING, PHASE_READY,
   ...automation,
   Migrator: migrator.Migrator,

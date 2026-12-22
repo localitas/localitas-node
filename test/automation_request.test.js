@@ -55,6 +55,13 @@ describe('typed automation requests', () => {
     assert.deepStrictEqual(wire(nightlySync()), FIXTURE);
   });
 
+  // As every SDK and Airflow (is_paused_upon_creation): left unset, the
+  // request leaves is_enabled out and core creates the automation paused.
+  it('leave is_enabled out unless set, so the automation is created paused', () => {
+    const req = new CreateAutomationRequest({ name: 'paused', triggerType: 'manual', dagConfig: new DAGConfig({ dagId: 'paused', nodes: [] }) });
+    assert.strictEqual('is_enabled' in wire(req), false);
+  });
+
   it('send priority_weight and the pubsub sensor in their phase D shape', () => {
     const node = sensorNode('wait_paid', 'any_node',
       pubsubSensor('orders', { cache: 'shop', match: { 'order.status': 'paid', total: 3 }, timeout: '10m' }),

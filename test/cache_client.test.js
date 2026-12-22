@@ -2,7 +2,7 @@
 // shape: data endpoints wrap their payload as {"error":"","result":...},
 // misses are 404s carrying that envelope, an unknown cache is a plain-text
 // 404, and create/delete cache answer unwrapped JSON.
-const { LocalitasClient, APIError } = require('../src/index');
+const { LocalitasClient, APIError, InvalidCacheKeyError, NotTextError, PubSubWS } = require('../src/index');
 const http = require('http');
 const { describe, it, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert');
@@ -46,6 +46,63 @@ describe('cache client', () => {
   const last = () => calls[calls.length - 1];
   const rejectsWith = (promise, status) =>
     assert.rejects(promise, (e) => e instanceof APIError && e.statusCode === status);
+
+  it('refuses the keys "." and ".." and values that are not text before sending', async () => {
+    const c = client.cache('test');
+    const keyCalls = {
+      get: (k) => c.get(k), getConsistent: (k) => c.getConsistent(k), ttl: (k) => c.ttl(k),
+      set: (k) => c.set(k, 'v'), del: (k) => c.del(k), incr: (k) => c.incr(k),
+      incrWithTTL: (k) => c.incrWithTTL(k), expire: (k) => c.expire(k, 60),
+      setNX: (k) => c.setNX(k, 'v'), getSet: (k) => c.getSet(k, 'v'),
+    };
+    for (const key of ['.', '..']) {
+      for (const [name, call] of Object.entries(keyCalls)) {
+        await assert.rejects(call(key), InvalidCacheKeyError, `${name}(${key})`);
+      }
+    }
+    for (const value of [Buffer.from([0xff]), new Uint8Array([1]), '\ud800', 'a\udc00b']) {
+      for (const name of ['set', 'setNX', 'getSet']) {
+        await assert.rejects(c[name]('k', value), NotTextError, `${name} of ${JSON.stringify(value)}`);
+      }
+    }
+    assert.deepStrictEqual(calls, []);
+  });
+
+  it('refuses strings that are not text in every structure before sending', async () => {
+    const c = client.cache('test');
+    const callsOf = (bad) => ({
+      'hash set field': () => c.hash('h').set({ [bad]: 'v' }),
+      'hash set value': () => c.hash('h').set({ f: bad }),
+      'hash fromJSON': () => c.hash('h').fromJSON(bad),
+      'list lpush': () => c.list('l').lpush('ok', bad),
+      'list rpush': () => c.list('l').rpush(bad),
+      'set add': () => c.setStore('s').add(bad),
+      'set rem': () => c.setStore('s').rem(bad),
+      'zset add': () => c.sortedSet('z').add([bad, 1]),
+      'zset rem': () => c.sortedSet('z').rem(bad),
+      'zset incrBy': () => c.sortedSet('z').incrBy(bad, 1),
+      'queue enqueue': () => c.queue('q').enqueue(bad),
+      'stack push': () => c.stack('st').push(bad),
+      'pubsub publish': () => c.pubSub('ch').publish(bad),
+      createCache: () => client.createCache(bad),
+    });
+    for (const bad of ['\ud800', 'a\udc00b']) {
+      for (const [name, call] of Object.entries(callsOf(bad))) {
+        await assert.rejects(call(), NotTextError, `${name} of ${JSON.stringify(bad)}`);
+      }
+    }
+    await assert.rejects(c.list('l').rpush(Buffer.from([0xff])), NotTextError, 'a list item of bytes');
+    assert.deepStrictEqual(calls, []);
+  });
+
+  it('refuses a socket publish that is not text', () => {
+    const ps = new PubSubWS({ url: 'ws://127.0.0.1:1/apps/cache/ws/test' });
+    try {
+      assert.throws(() => ps.publish('ch', '\ud800'), NotTextError);
+    } finally {
+      ps.close();
+    }
+  });
 
   it('kv methods unwrap the result', async () => {
     const stats = { name: 'test', hits: 1, misses: 1, sets: 3, deletes: 0, evictions: 0, key_count: 3, hit_rate: 50 };
