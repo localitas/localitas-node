@@ -715,6 +715,36 @@ class LocalitasClient {
     return this._do('DELETE', `/apps/vault/api/credentials/${esc(publicId)}`);
   }
 
+  /** Credential publicId's metadata, never its secrets. */
+  async vaultGetCredential(publicId) {
+    return this._do('GET', `/apps/vault/api/credentials/${esc(publicId)}`);
+  }
+
+  /**
+   * Give credential publicId a new public ID, the old one no longer naming
+   * it, and return the new one. Its secrets are unchanged.
+   */
+  async vaultRegenerateId(publicId) {
+    const result = await this._do('POST', `/apps/vault/api/credentials/${esc(publicId)}/regenerate-id`);
+    return result?.public_id || '';
+  }
+
+  /** The users and groups credential publicId is shared with: each { user_id or group_id, permission }. */
+  async vaultListMembers(publicId) {
+    const result = await this._do('GET', `/apps/vault/api/credentials/${esc(publicId)}/members`);
+    return result?.members || [];
+  }
+
+  /** Share credential publicId with a user or a group. */
+  async vaultAddMember(publicId, { userId = '', groupId = '', permission = 'read' } = {}) {
+    return this._do('POST', `/apps/vault/api/credentials/${esc(publicId)}/members`, { user_id: userId, group_id: groupId, permission });
+  }
+
+  /** Stop sharing credential publicId with a user or a group. */
+  async vaultRemoveMember(publicId, { userId = '', groupId = '' } = {}) {
+    return this._do('DELETE', `/apps/vault/api/credentials/${esc(publicId)}/members`, { user_id: userId, group_id: groupId });
+  }
+
   // ── Metrics (TSDB) ─────────────────────────────────────────
 
   /** Ingest structured metric points. Each is { name, value, type?, tags? }.
@@ -722,6 +752,20 @@ class LocalitasClient {
   async ingestMetrics(metrics) {
     const result = await this._do('POST', '/apps/tsdb/api/ingest', { metrics });
     return result?.accepted || 0;
+  }
+
+  /**
+   * The points of metric from `from` to `to` (Dates; core's default: the
+   * last hour), one series per tag set: each { metric, tags, points:
+   * [{ timestamp, value }] }. `tags` keeps the series that carry every one
+   * of them; a tag value holds no comma.
+   */
+  async queryMetrics(metric, { from, to, tags } = {}) {
+    const q = new URLSearchParams({ metric });
+    if (from) q.set('from', from.toISOString());
+    if (to) q.set('to', to.toISOString());
+    if (tags && Object.keys(tags).length) q.set('tags', Object.entries(tags).map(([k, v]) => `${k}:${v}`).join(','));
+    return (await this._do('GET', `/apps/tsdb/api/query?${q}`)) || [];
   }
 
   /** Ingest DogStatsD-format metric lines (text/plain). Returns accepted count. */
