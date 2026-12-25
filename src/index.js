@@ -387,6 +387,17 @@ class LocalitasClient {
     });
   }
 
+  /**
+   * Run migration migrationId's down SQL (its id as applyMigration answered
+   * it) in one replicated transaction and record it rolled back. One already
+   * rolled back answers its record and runs nothing; one with no down SQL is
+   * a 409. Applying its version again runs its up SQL again, under the same
+   * ID.
+   */
+  async rollbackDatabaseMigration(dbId, migrationId) {
+    return this._do('POST', `/apps/data/api/databases/${esc(dbId)}/migrations/${esc(migrationId)}/rollback`);
+  }
+
   // ── Tables & Rows ──────────────────────────────────────────
 
   async listTables(dbId) {
@@ -427,6 +438,20 @@ class LocalitasClient {
    *  value as JavaScript holds it. */
   async sqlQuery(dbId, sql, ...args) {
     const result = await this._do('POST', `/apps/data/api/databases/${esc(dbId)}/query`, { sql, args });
+    if (result && Array.isArray(result.rows)) result.rows = result.rows.map((row) => row.map(sqlValue));
+    return result;
+  }
+
+  /**
+   * sqlQuery with options: maxStaleness, a duration as Go writes one ('500ms',
+   * '5s', '1h'), lets the node reached answer from its own copy when that
+   * copy was confirmed current within it, with no leader to ask; past it the
+   * read is a 503 to try again. Without it, a linearizable read.
+   */
+  async sqlQueryWith(dbId, { maxStaleness = '' } = {}, sql, ...args) {
+    const body = { sql, args };
+    if (maxStaleness) body.max_staleness = maxStaleness;
+    const result = await this._do('POST', `/apps/data/api/databases/${esc(dbId)}/query`, body);
     if (result && Array.isArray(result.rows)) result.rows = result.rows.map((row) => row.map(sqlValue));
     return result;
   }
