@@ -415,6 +415,64 @@ function branchNode(id, strategy, branch, fields = {}) {
   return new DAGNode(id, 'branch', strategy, instance('branchNode branch', branch, Branch, { required: true }), fields);
 }
 
+/** One answer of an approval and the tasks right after it that run when it
+ *  is chosen (none: it names none; when any option names some, the
+ *  approval branches). */
+function option(label, follow) {
+  return { label: text('option label', label, { required: true }), follow: isSet(follow) ? strings('follow', follow) : null };
+}
+
+/** An approval node's question (Airflow's HITLOperator): subject and body
+ *  (templates, as a body's), the options to choose among (labels or
+ *  option(...); multiple: more than one), params the answer's form (Params),
+ *  assignedUsers the user IDs who may answer (none: the automation's
+ *  owner), responseTimeout how long it waits (default 7 days) and defaults
+ *  the options it takes then (none: the task fails). */
+class Approval {
+  constructor({ subject, body, options, multiple, params, assignedUsers, responseTimeout, defaults, ...rest } = {}) {
+    checkKeys('Approval', rest, []);
+    if (!Array.isArray(options) || options.length === 0) throw new TypeError('an approval needs options to choose among');
+    const opts = options.map((o) => (typeof o === 'string' ? option(o) : option(o && o.label, o && o.follow)));
+    const labels = opts.map((o) => o.label);
+    if (new Set(labels).size !== labels.length) throw new TypeError(`an approval lists an option twice: ${labels.join(', ')}`);
+    const users = strings('assignedUsers', assignedUsers);
+    if (users && new Set(users).size !== users.length) throw new TypeError("an approval's assignedUsers are user IDs, each once");
+    const defs = strings('defaults', defaults);
+    for (const d of defs || []) {
+      if (!labels.includes(d)) throw new TypeError(`approval default ${JSON.stringify(d)} is not one of its options`);
+    }
+    if (defs && defs.length > 1 && !multiple) throw new TypeError('an approval that is not multiple takes one default');
+    const wireParams = {};
+    for (const [name, p] of Object.entries(object('params', params) || {})) {
+      instance(`approval param ${name}`, p, Param, { required: true });
+      if (defs && defs.length && p._wire.required && !('default' in p._wire)) {
+        throw new TypeError(`an approval with defaults takes its params' defaults when it times out; param ${name} is required and has none`);
+      }
+      wireParams[name] = p;
+    }
+    this._wire = compact({
+      subject: text('subject', subject, { required: true }),
+      body: text('body', body),
+      options: opts,
+      multiple: bool('multiple', multiple) ? true : undefined,
+      params: Object.keys(wireParams).length ? wireParams : undefined,
+      assigned_users: users,
+      response_timeout: duration('response_timeout', responseTimeout),
+      defaults: defs,
+    });
+  }
+
+  toJSON() {
+    return this._wire;
+  }
+}
+
+/** An approval task, which waits, holding no node, for its users' answer:
+ *  approval is an Approval; fields as httpNode's. */
+function approvalNode(id, strategy, approval, fields = {}) {
+  return new DAGNode(id, 'approval', strategy, instance('approvalNode approval', approval, Approval, { required: true }), fields);
+}
+
 /** A task group with what its first tasks wait for, or a tooltip. */
 function group(groupId, { tooltip, dependencies, ...rest } = {}) {
   checkKeys('group', rest, []);
@@ -623,4 +681,5 @@ module.exports = {
   Branch, branchNode, when, group, TRIGGER_RULES, COMPLETION_SKIPPED,
   WEIGHT_RULE_DOWNSTREAM, WEIGHT_RULE_UPSTREAM, WEIGHT_RULE_ABSOLUTE,
   AssetTrigger, allOf, anyOf,
+  Approval, approvalNode, option,
 };
