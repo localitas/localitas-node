@@ -375,6 +375,80 @@ class LocalitasClient {
     return this._do('DELETE', `/apps/data/api/databases/${esc(dbId)}`);
   }
 
+  /**
+   * Export database dbId, whole, as a SQLite file: one point in time, the
+   * person's tables without Localitas's own (its replication tables and
+   * search index), which any sqlite3 opens. Without dest it resolves to the
+   * file's bytes (a Buffer); with dest, a path, it writes the file beside
+   * that name, renames it there once whole, and resolves to its size. A
+   * system database is refused (403), as is an export the node has no room
+   * to copy (507).
+   * @param {string} dbId
+   * @param {string|null} [dest]
+   * @returns {Promise<Buffer|number>}
+   */
+  async exportDatabase(dbId, dest = null) {
+    const route = `/apps/data/api/databases/${esc(dbId)}/export`;
+    const url = this._url(route);
+    const headers = {};
+    const bearer = await this._bearer();
+    if (bearer) headers['Authorization'] = `Bearer ${bearer}`;
+    let resp;
+    try {
+      resp = await fetch(url, { method: 'GET', headers });
+    } catch (e) {
+      throw new TransportError('GET', url, e);
+    }
+    if (!resp.ok) throw new APIError('GET', route, resp.status, await resp.text());
+    if (dest === null) return Buffer.from(await resp.arrayBuffer());
+    const fs = require('fs');
+    const path = require('path');
+    const { pipeline } = require('stream/promises');
+    const { Readable } = require('stream');
+    const part = path.join(path.dirname(dest), `.${path.basename(dest)}.part`);
+    try {
+      await pipeline(Readable.fromWeb(resp.body), fs.createWriteStream(part));
+    } catch (e) {
+      fs.rmSync(part, { force: true });
+      throw new TransportError('GET', url, e);
+    }
+    fs.renameSync(part, dest);
+    return fs.statSync(dest).size;
+  }
+
+  /**
+   * Make a new database named name ('' for the server's default) from a
+   * SQLite file: src is a path or the file's bytes (a Buffer or Uint8Array).
+   * Its tables, rows and rowids, sequences, indexes, views, triggers and
+   * pragmas come in; nothing is kept unless all of it is. A file that is not
+   * SQLite, is in WAL mode, damaged, a node's own copy or holds virtual
+   * tables is refused (400); one past core.apps.data.import_max_bytes is
+   * 413; no room on the node is 507.
+   * @param {string} name
+   * @param {string|Uint8Array} src
+   * @returns {Promise<object>} the new database
+   */
+  async importDatabase(name, src) {
+    let route = '/apps/data/api/databases/import';
+    if (name) route += `?name=${encodeURIComponent(name)}`;
+    const url = this._url(route);
+    const headers = { 'Content-Type': 'application/vnd.sqlite3' };
+    const bearer = await this._bearer();
+    if (bearer) headers['Authorization'] = `Bearer ${bearer}`;
+    const opts = { method: 'POST', headers };
+    if (typeof src === 'string') {
+      const fs = require('fs');
+      headers['Content-Length'] = String(fs.statSync(src).size);
+      opts.body = fs.createReadStream(src);
+      opts.duplex = 'half';
+    } else {
+      opts.body = src;
+    }
+    const { resp, text } = await send('POST', url, opts);
+    if (!resp.ok) throw new APIError('POST', route, resp.status, text);
+    return parseJSON(text);
+  }
+
   // ── Migrations ─────────────────────────────────────────────
 
   async listMigrations(dbId) {
