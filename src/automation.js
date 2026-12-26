@@ -19,7 +19,13 @@ const net = require('node:net');
 const { checkAppName, checkAppPath } = require('./address');
 
 const STRATEGIES = ['raft_leader', 'any_node', 'all_nodes', 'local_only'];
-const TRIGGER_RULES = ['all_success', 'all_done', 'one_success', 'one_failed', 'none_failed'];
+const TRIGGER_RULES = ['all_success', 'all_failed', 'all_done', 'all_skipped', 'one_success', 'one_failed', 'none_failed',
+  'none_failed_min_one_success', 'none_skipped', 'always'];
+const BRANCH_OPS = ['==', '!=', '<', '>', 'in', 'exists'];
+/** A completion's status that skips the task the call was. */
+const COMPLETION_SKIPPED = 'skipped';
+const GROUP_ID = /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/;
+const TEMPLATE = /\{\{\w+(\.\w+)*\}\}/;
 const SENSOR_WAITS = ['event', 'file', 'time', 'pubsub'];
 const CATCHUPS = ['latest', 'all'];
 const DURATION = /^(\d+(\.\d+)?(ns|us|µs|ms|s|m|h))+$/;
@@ -245,7 +251,10 @@ function pubsubSensor(channel, { match, cache, timeout } = {}) {
 }
 
 const NODE_FIELDS = ['dependencies', 'retries', 'retryDelay', 'pool', 'poolSlots', 'priorityWeight', 'dependsOnPast', 'triggerRule',
-  'retryExponentialBackoff', 'maxRetryDelay', 'executionTimeout'];
+  'retryExponentialBackoff', 'maxRetryDelay', 'executionTimeout',
+  // Authoring: the task group it is shown in, the setups it tears down,
+  // whether its failure fails the run.
+  'group', 'teardownFor', 'onFailureFailRun'];
 // The names templates read a run's context by: no node may take one.
 const RESERVED_NODE_IDS = ['params', 'run', 'event'];
 const PARAM_TYPES = ['string', 'integer', 'number', 'boolean', 'array', 'object'];
@@ -257,6 +266,21 @@ function backoff(value) {
     throw new RangeError(`retry_exponential_backoff must be 0 or from 1 to 10, got ${value}`);
   }
   return value || undefined;
+}
+
+/** A task's group and teardown settings, checked as core checks them. */
+function authoring(nodeId, fields) {
+  if (isSet(fields.group) && (typeof fields.group !== 'string' || !GROUP_ID.test(fields.group))) {
+    throw new TypeError(`group ${JSON.stringify(fields.group)} is not a group ID: names of letters, digits, _ and -, nested with dots`);
+  }
+  const teardownFor = strings('teardown_for', fields.teardownFor);
+  const failsRun = bool('on_failure_fail_run', fields.onFailureFailRun);
+  if (failsRun && !teardownFor) throw new TypeError('on_failure_fail_run is for a teardown (a task with teardownFor)');
+  if (teardownFor && isSet(fields.triggerRule)) {
+    throw new TypeError('a teardown takes no trigger_rule: it runs once its upstreams are done and a setup succeeded');
+  }
+  if (teardownFor && teardownFor.includes(nodeId)) throw new TypeError(`${nodeId} tears itself down`);
+  return { group: fields.group, teardown_for: teardownFor, on_failure_fail_run: failsRun ? true : undefined };
 }
 
 /** A DAG task. Built by httpNode and sensorNode. */
@@ -282,6 +306,7 @@ class DAGNode {
       max_retry_delay: duration('max_retry_delay', fields.maxRetryDelay),
       execution_timeout: duration('execution_timeout', fields.executionTimeout),
       metadata,
+      ...authoring(nodeId, fields),
     });
   }
 
@@ -300,6 +325,63 @@ function httpNode(id, strategy, settings, fields = {}) {
 /** A sensor task: sensor is a Sensor; fields as httpNode's. */
 function sensorNode(id, strategy, sensor, fields = {}) {
   return new DAGNode(id, 'sensor', strategy, instance('sensorNode sensor', sensor, Sensor, { required: true }), fields);
+}
+
+const scalar = (v) => typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v));
+
+/** A branch condition: value (a template, "{{fetch.response.env}}")
+ *  compared to literal: == and != a string, number or boolean; < and > a
+ *  number; in an array of them; exists takes none. */
+function when(value, op, literal) {
+  if (typeof value !== 'string' || !TEMPLATE.test(value)) {
+    throw new TypeError(`when.value ${JSON.stringify(value)} names nothing to read: write a template, e.g. {{fetch.status}}`);
+  }
+  oneOf('when.op', op, BRANCH_OPS);
+  if (op === 'exists') {
+    if (isSet(literal)) throw new TypeError('when.op exists takes no literal');
+  } else if (op === '==' || op === '!=') {
+    if (!scalar(literal)) throw new TypeError(`when.op ${op} needs a literal string, number or boolean`);
+  } else if (op === '<' || op === '>') {
+    if (typeof literal !== 'number' || !Number.isFinite(literal)) throw new TypeError(`when.op ${op} needs a literal number`);
+  } else if (!Array.isArray(literal) || literal.length === 0 || !literal.every(scalar)) {
+    throw new TypeError('when.op in needs a literal array of strings, numbers or booleans');
+  }
+  return compact({ value, op, literal });
+}
+
+/** A branch's choice: cases [{ when: when(...), follow: [task IDs] }],
+ *  the first holding naming the tasks right after it to run; none holding,
+ *  default does (none: every one is skipped). */
+class Branch {
+  constructor({ cases, default: def, ...rest } = {}) {
+    checkKeys('Branch', rest, []);
+    if (!Array.isArray(cases) || cases.length === 0) throw new TypeError('a branch needs at least one case');
+    const wireCases = cases.map((c, i) => {
+      checkKeys(`branch case ${i + 1}`, c, ['when', 'follow']);
+      if (!c.when || typeof c.when.op !== 'string') throw new TypeError(`branch case ${i + 1} needs when(...)`);
+      if (!Array.isArray(c.follow) || c.follow.some((s) => typeof s !== 'string' || !s)) {
+        throw new TypeError(`branch case ${i + 1}: follow must be an array of task IDs`);
+      }
+      return { when: c.when, follow: c.follow };
+    });
+    this._wire = compact({ cases: wireCases, default: strings('default', def) });
+  }
+
+  toJSON() {
+    return this._wire;
+  }
+}
+
+/** A branch task, calling nothing: branch is a Branch; fields as httpNode's. */
+function branchNode(id, strategy, branch, fields = {}) {
+  return new DAGNode(id, 'branch', strategy, instance('branchNode branch', branch, Branch, { required: true }), fields);
+}
+
+/** A task group with what its first tasks wait for, or a tooltip. */
+function group(groupId, { tooltip, dependencies, ...rest } = {}) {
+  checkKeys('group', rest, []);
+  if (typeof groupId !== 'string' || !GROUP_ID.test(groupId)) throw new TypeError(`group ${JSON.stringify(groupId)} is not a group ID`);
+  return compact({ group_id: groupId, tooltip: text('tooltip', tooltip), dependencies: strings('dependencies', dependencies) });
 }
 
 /** A periodic trigger: a cron schedule read in timezone (UTC when unset). */
@@ -403,10 +485,13 @@ class Param {
  *  params each run is given ({name: Param}), read as {{params.<name>}}. */
 class DAGConfig {
   constructor(opts = {}) {
-    checkKeys('DAGConfig', opts, ['dagId', 'name', 'description', 'nodes', 'params']);
+    checkKeys('DAGConfig', opts, ['dagId', 'name', 'description', 'nodes', 'params', 'groups']);
     const nodes = opts.nodes || [];
     if (!Array.isArray(nodes) || nodes.some((n) => !(n instanceof DAGNode))) {
-      throw new TypeError('DAGConfig nodes must be DAGNodes (httpNode, sensorNode)');
+      throw new TypeError('DAGConfig nodes must be DAGNodes (httpNode, sensorNode, branchNode)');
+    }
+    if (isSet(opts.groups) && (!Array.isArray(opts.groups) || opts.groups.some((g) => !g || typeof g.group_id !== 'string'))) {
+      throw new TypeError('DAGConfig groups must be group(...)s');
     }
     const params = object('params', opts.params);
     for (const [name, p] of Object.entries(params || {})) {
@@ -424,6 +509,7 @@ class DAGConfig {
       description: text('dag description', opts.description),
       nodes,
       params: params && Object.keys(params).length > 0 ? params : undefined,
+      groups: opts.groups && opts.groups.length > 0 ? opts.groups : undefined,
     });
   }
 
@@ -456,4 +542,5 @@ class CreateAutomationRequest {
 module.exports = {
   AppCall, appCall, HTTPSettings, Sensor, eventSensor, timeSensor, fileSensor, pubsubSensor,
   DAGNode, httpNode, sensorNode, PeriodicTrigger, EventTrigger, TriggerConfig, Param, DAGConfig, CreateAutomationRequest,
+  Branch, branchNode, when, group, TRIGGER_RULES, COMPLETION_SKIPPED,
 };
