@@ -254,9 +254,45 @@ const NODE_FIELDS = ['dependencies', 'retries', 'retryDelay', 'pool', 'poolSlots
   'retryExponentialBackoff', 'maxRetryDelay', 'executionTimeout',
   // Authoring: the task group it is shown in, the setups it tears down,
   // whether its failure fails the run.
-  'group', 'teardownFor', 'onFailureFailRun'];
+  'group', 'teardownFor', 'onFailureFailRun',
+  // Mapping: the list it is mapped over ("{{fetch.response.items}}"), and
+  // how its waiting weight is made from priorityWeight.
+  'expandOver', 'weightRule',
+  // The assets (by ID) the task updates when it succeeds.
+  'outlets'];
 // The names templates read a run's context by: no node may take one.
-const RESERVED_NODE_IDS = ['params', 'run', 'event'];
+const RESERVED_NODE_IDS = ['params', 'run', 'event', 'map'];
+// Weight rules (Airflow's): priority_weight plus every later task's
+// (downstream, core's default), every earlier task's (upstream), or alone.
+const WEIGHT_RULE_DOWNSTREAM = 'downstream';
+const WEIGHT_RULE_UPSTREAM = 'upstream';
+const WEIGHT_RULE_ABSOLUTE = 'absolute';
+const WEIGHT_RULES = [WEIGHT_RULE_DOWNSTREAM, WEIGHT_RULE_UPSTREAM, WEIGHT_RULE_ABSOLUTE];
+const OVER = /^\{\{(\w+)((?:\.\w+)*)\}\}$/;
+const MAP_REF = /\{\{map\.(\w+)/g;
+
+/** A task's mapping and weight rule, checked as core checks them. */
+function mapping(nodeId, nodeType, metadata, fields) {
+  const weightRule = isSet(fields.weightRule) ? oneOf('weight_rule', fields.weightRule, WEIGHT_RULES) : undefined;
+  const refs = [...JSON.stringify(metadata === undefined ? null : metadata).matchAll(MAP_REF)].map((m) => m[1]);
+  if (!isSet(fields.expandOver)) {
+    if (refs.length > 0) throw new TypeError(`${nodeId} reads {{map.${refs[0]}}} but is not mapped (expandOver)`);
+    return { weight_rule: weightRule };
+  }
+  const m = typeof fields.expandOver === 'string' ? OVER.exec(fields.expandOver) : null;
+  if (!m) {
+    throw new TypeError(`expandOver must be one template naming an upstream and a path into its output, as {{fetch.items}}; got ${JSON.stringify(fields.expandOver)}`);
+  }
+  if (!(fields.dependencies || []).includes(m[1])) {
+    throw new TypeError(`expandOver reads ${m[1]}, which is not a direct upstream of ${nodeId} (list it in its dependencies)`);
+  }
+  if (nodeType === 'branch' || nodeType === 'sensor') throw new TypeError(`a ${nodeType} cannot be mapped`);
+  if (isSet(fields.teardownFor)) throw new TypeError('a teardown cannot be mapped');
+  for (const r of refs) {
+    if (r !== 'index' && r !== 'item') throw new TypeError(`{{map.${r}}} is no map field; a mapped task reads {{map.index}} and {{map.item}}`);
+  }
+  return { expand: { over: fields.expandOver }, weight_rule: weightRule };
+}
 const PARAM_TYPES = ['string', 'integer', 'number', 'boolean', 'array', 'object'];
 const PARAM_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 
@@ -305,8 +341,10 @@ class DAGNode {
       retry_exponential_backoff: backoff(fields.retryExponentialBackoff),
       max_retry_delay: duration('max_retry_delay', fields.maxRetryDelay),
       execution_timeout: duration('execution_timeout', fields.executionTimeout),
+      outlets: strings('outlets', fields.outlets),
       metadata,
       ...authoring(nodeId, fields),
+      ...mapping(nodeId, nodeType, metadata, fields),
     });
   }
 
@@ -377,6 +415,148 @@ function branchNode(id, strategy, branch, fields = {}) {
   return new DAGNode(id, 'branch', strategy, instance('branchNode branch', branch, Branch, { required: true }), fields);
 }
 
+/** One answer of an approval and the tasks right after it that run when it
+ *  is chosen (none: it names none; when any option names some, the
+ *  approval branches). */
+function option(label, follow) {
+  return { label: text('option label', label, { required: true }), follow: isSet(follow) ? strings('follow', follow) : null };
+}
+
+/** An approval node's question (Airflow's HITLOperator): subject and body
+ *  (templates, as a body's), the options to choose among (labels or
+ *  option(...); multiple: more than one), params the answer's form (Params),
+ *  assignedUsers the user IDs who may answer (none: the automation's
+ *  owner), responseTimeout how long it waits (default 7 days) and defaults
+ *  the options it takes then (none: the task fails). */
+class Approval {
+  constructor({ subject, body, options, multiple, params, assignedUsers, responseTimeout, defaults, ...rest } = {}) {
+    checkKeys('Approval', rest, []);
+    if (!Array.isArray(options) || options.length === 0) throw new TypeError('an approval needs options to choose among');
+    const opts = options.map((o) => (typeof o === 'string' ? option(o) : option(o && o.label, o && o.follow)));
+    const labels = opts.map((o) => o.label);
+    if (new Set(labels).size !== labels.length) throw new TypeError(`an approval lists an option twice: ${labels.join(', ')}`);
+    const users = strings('assignedUsers', assignedUsers);
+    if (users && new Set(users).size !== users.length) throw new TypeError("an approval's assignedUsers are user IDs, each once");
+    const defs = strings('defaults', defaults);
+    for (const d of defs || []) {
+      if (!labels.includes(d)) throw new TypeError(`approval default ${JSON.stringify(d)} is not one of its options`);
+    }
+    if (defs && defs.length > 1 && !multiple) throw new TypeError('an approval that is not multiple takes one default');
+    const wireParams = {};
+    for (const [name, p] of Object.entries(object('params', params) || {})) {
+      instance(`approval param ${name}`, p, Param, { required: true });
+      if (defs && defs.length && p._wire.required && !('default' in p._wire)) {
+        throw new TypeError(`an approval with defaults takes its params' defaults when it times out; param ${name} is required and has none`);
+      }
+      wireParams[name] = p;
+    }
+    this._wire = compact({
+      subject: text('subject', subject, { required: true }),
+      body: text('body', body),
+      options: opts,
+      multiple: bool('multiple', multiple) ? true : undefined,
+      params: Object.keys(wireParams).length ? wireParams : undefined,
+      assigned_users: users,
+      response_timeout: duration('response_timeout', responseTimeout),
+      defaults: defs,
+    });
+  }
+
+  toJSON() {
+    return this._wire;
+  }
+}
+
+const RUN_ENDS = ['completed', 'failed'];
+const ON_PARENT_ENDS = ['terminate', 'abandon'];
+const DEADLINE_REFERENCES = ['queued_at', 'logical_time', 'started_at'];
+
+function runEnds(what, value) {
+  const states = strings(what, value);
+  if (!states) return undefined;
+  states.forEach((s) => oneOf(what, s, RUN_ENDS));
+  if (new Set(states).size !== states.length) throw new TypeError(`${what} names a state twice`);
+  return states;
+}
+
+/** A run_automation task's settings: the automation whose run it starts
+ *  (automationId, the same owner's), its conf (that automation's params;
+ *  strings may be templates, one that is a single template takes the value
+ *  it names), and, with wait, the ends of that run that let the task succeed
+ *  (allowedStates, default completed) or fail it (failedStates, default
+ *  failed), how long it waits (timeout), and whether that run is marked
+ *  failed when the task ends first (onParentEnd 'terminate', the default)
+ *  or left to go on ('abandon'). */
+class RunAutomation {
+  constructor(automationId, opts = {}) {
+    checkKeys('RunAutomation', opts, ['conf', 'wait', 'allowedStates', 'failedStates', 'onParentEnd', 'timeout']);
+    const wait = bool('wait', opts.wait);
+    if (!wait && ['allowedStates', 'failedStates', 'onParentEnd', 'timeout'].some((k) => isSet(opts[k]))) {
+      throw new TypeError('allowedStates, failedStates, onParentEnd and timeout are for a run_automation task that waits');
+    }
+    const allowed = runEnds('allowed_states', opts.allowedStates);
+    const failed = runEnds('failed_states', opts.failedStates);
+    const both = (allowed || []).filter((s) => (failed || []).includes(s));
+    if (both.length > 0) throw new TypeError(`allowed_states and failed_states both name ${both.join(', ')}`);
+    this._wire = compact({
+      automation_id: text('automation_id', automationId, { required: true }),
+      conf: object('conf', opts.conf),
+      wait: wait ? true : undefined,
+      allowed_states: allowed,
+      failed_states: failed,
+      on_parent_end: isSet(opts.onParentEnd) ? oneOf('on_parent_end', opts.onParentEnd, ON_PARENT_ENDS) : undefined,
+      timeout: duration('timeout', opts.timeout),
+    });
+  }
+
+  toJSON() {
+    return this._wire;
+  }
+}
+
+/** An approval task, which waits, holding no node, for its users' answer:
+ *  approval is an Approval; fields as httpNode's. */
+function approvalNode(id, strategy, approval, fields = {}) {
+  return new DAGNode(id, 'approval', strategy, instance('approvalNode approval', approval, Approval, { required: true }), fields);
+}
+
+/** A run_automation task: run is a RunAutomation; fields as httpNode's. */
+function runAutomationNode(id, strategy, run, fields = {}) {
+  return new DAGNode(id, 'run_automation', strategy, instance('runAutomationNode run', run, RunAutomation, { required: true }), fields);
+}
+
+/** When a run not finished yet is late: reference ('queued_at',
+ *  'logical_time', 'started_at') plus interval ("30m"); its miss notifies at
+ *  notify ('flash' or 'pushover') and starts automationId; one at least. */
+function deadline(reference, interval, { notify, automationId, ...rest } = {}) {
+  checkKeys('deadline', rest, []);
+  if (isSet(notify)) oneOf('deadline notify', notify, ['none', 'flash', 'pushover']);
+  if (!['flash', 'pushover'].includes(notify) && !isSet(automationId)) {
+    throw new TypeError('a deadline does nothing when missed: give it notify (flash or pushover) or automationId');
+  }
+  return compact({
+    reference: oneOf('deadline reference', reference, DEADLINE_REFERENCES),
+    interval: duration('deadline interval', text('deadline interval', interval, { required: true })),
+    notify,
+    automation_id: text('automation_id', automationId),
+  });
+}
+
+/** Starts automationId when a run, or one of tasks' tries, ends one way
+ *  (TriggerConfig's onFailure, onSuccess, onRetry). */
+function callback(automationId, { tasks, ...rest } = {}) {
+  checkKeys('callback', rest, []);
+  const named = strings('callback tasks', tasks);
+  if (named && new Set(named).size !== named.length) throw new TypeError('a callback names a task twice');
+  return compact({ automation_id: text('automation_id', automationId, { required: true }), tasks: named });
+}
+
+function isCallback(what, value) {
+  if (!isSet(value)) return undefined;
+  if (typeof value !== 'object' || typeof value.automation_id !== 'string') throw new TypeError(`${what} must be a callback(...)`);
+  return value;
+}
+
 /** A task group with what its first tasks wait for, or a tooltip. */
 function group(groupId, { tooltip, dependencies, ...rest } = {}) {
   checkKeys('group', rest, []);
@@ -424,19 +604,72 @@ class EventTrigger {
   }
 }
 
+/** Checks an asset condition: an asset ID, or {all|any: [conditions]}. */
+function assetCondition(what, c) {
+  if (typeof c === 'string') return text(what, c, { required: true });
+  const keys = c && typeof c === 'object' && !Array.isArray(c) ? Object.keys(c) : [];
+  if (keys.length !== 1 || !['all', 'any'].includes(keys[0])) {
+    throw new TypeError(`${what} must be an asset ID or {all|any: [...]}`);
+  }
+  const items = c[keys[0]];
+  if (!Array.isArray(items) || items.length === 0) throw new TypeError(`${what} must list its conditions`);
+  items.forEach((s, i) => assetCondition(`${what}.${keys[0]}[${i}]`, s));
+  return c;
+}
+
+/** Every one of conditions (asset IDs, allOf, anyOf) holds. */
+const allOf = (...conditions) => ({ all: conditions });
+/** One of conditions (asset IDs, allOf, anyOf) holds. */
+const anyOf = (...conditions) => ({ any: conditions });
+
+/**
+ * trigger_type 'asset': run once all of the conditions hold (every asset
+ * updated since the last run) or any does. batch says whether a run takes
+ * every pending event (true) or each event runs once (false); unset, a run
+ * per event when one asset updated alone is enough, else batched.
+ */
+class AssetTrigger {
+  constructor(opts = {}) {
+    checkKeys('AssetTrigger', opts, ['all', 'any', 'batch']);
+    const all = isSet(opts.all) && opts.all.length ? opts.all : undefined;
+    const any = isSet(opts.any) && opts.any.length ? opts.any : undefined;
+    if (!all === !any) throw new TypeError('an asset trigger takes all or any, one of them, non-empty');
+    assetCondition('asset trigger', all ? { all } : { any });
+    this._wire = compact({ all, any, batch: bool('batch', opts.batch) });
+  }
+
+  toJSON() {
+    return this._wire;
+  }
+}
+
 /** When an automation runs and how its runs are bounded. */
 class TriggerConfig {
   constructor(opts = {}) {
-    checkKeys('TriggerConfig', opts, ['periodic', 'event', 'retries', 'retryDelay', 'maxActiveRuns', 'sla', 'maxActiveTasks', 'dagrunTimeout']);
+    checkKeys('TriggerConfig', opts, ['periodic', 'event', 'asset', 'retries', 'retryDelay', 'maxActiveRuns', 'sla', 'maxActiveTasks', 'dagrunTimeout',
+      'deadlines', 'onFailure', 'onSuccess', 'onRetry']);
+    if (isSet(opts.deadlines)) {
+      if (!Array.isArray(opts.deadlines) || opts.deadlines.some((d) => !d || typeof d.reference !== 'string')) {
+        throw new TypeError('deadlines must be deadline(...)s');
+      }
+      if (opts.deadlines.length > 10) throw new RangeError(`an automation has at most 10 deadlines, got ${opts.deadlines.length}`);
+      const names = opts.deadlines.map((d) => `${d.reference}+${d.interval}`);
+      if (new Set(names).size !== names.length) throw new TypeError('a deadline is given twice');
+    }
     this._wire = compact({
       periodic: instance('periodic', opts.periodic, PeriodicTrigger),
       event: instance('event', opts.event, EventTrigger),
+      asset: instance('asset', opts.asset, AssetTrigger),
       retries: integer('retries', opts.retries, 0),
       retry_delay: duration('retry_delay', opts.retryDelay),
       max_active_runs: integer('max_active_runs', opts.maxActiveRuns, 0),
       sla: duration('sla', opts.sla),
       max_active_tasks: integer('max_active_tasks', opts.maxActiveTasks, 0, 1000),
       dagrun_timeout: duration('dagrun_timeout', opts.dagrunTimeout),
+      deadlines: opts.deadlines && opts.deadlines.length > 0 ? opts.deadlines : undefined,
+      on_failure: isCallback('onFailure', opts.onFailure),
+      on_success: isCallback('onSuccess', opts.onSuccess),
+      on_retry: isCallback('onRetry', opts.onRetry),
     });
   }
 
@@ -543,4 +776,8 @@ module.exports = {
   AppCall, appCall, HTTPSettings, Sensor, eventSensor, timeSensor, fileSensor, pubsubSensor,
   DAGNode, httpNode, sensorNode, PeriodicTrigger, EventTrigger, TriggerConfig, Param, DAGConfig, CreateAutomationRequest,
   Branch, branchNode, when, group, TRIGGER_RULES, COMPLETION_SKIPPED,
+  WEIGHT_RULE_DOWNSTREAM, WEIGHT_RULE_UPSTREAM, WEIGHT_RULE_ABSOLUTE,
+  AssetTrigger, allOf, anyOf,
+  Approval, approvalNode, option,
+  RunAutomation, runAutomationNode, deadline, callback,
 };

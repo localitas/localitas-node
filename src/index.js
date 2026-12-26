@@ -1321,6 +1321,12 @@ function esc(s) {
   return encodeURIComponent(String(s));
 }
 
+/** A mapped task instance's index: an integer from 0. */
+function checkMapIndex(i) {
+  if (!Number.isInteger(i) || i < 0) throw new RangeError(`mapIndex must be an instance's index from 0, got ${JSON.stringify(i)}`);
+  return i;
+}
+
 /**
  * Whether an upload's request answered status is tried again: 409, a wrong
  * offset or the upload still held by an earlier request that has not let go
@@ -1896,11 +1902,13 @@ class AutomationClient {
   /**
    * Mark task of the run 'success', 'failed' or 'skipped', with the tasks
    * after it (downstream) or before it (upstream); the run goes on from it,
-   * or, finished, moves to its new end at the same try.
+   * or, finished, moves to its new end at the same try. A mapped task's
+   * mark is each instance's, or with mapIndex the one instance's.
    */
-  async setTaskState(runId, task, state, { downstream = false, upstream = false, reason = '' } = {}) {
-    return this._client._do('POST', `/apps/automation/api/runs/${esc(runId)}/tasks/${esc(task)}/state`,
-      { state, downstream, upstream, reason });
+  async setTaskState(runId, task, state, { downstream = false, upstream = false, reason = '', mapIndex } = {}) {
+    const body = { state, downstream, upstream, reason };
+    if (mapIndex !== undefined && mapIndex !== null) body.map_index = checkMapIndex(mapIndex);
+    return this._client._do('POST', `/apps/automation/api/runs/${esc(runId)}/tasks/${esc(task)}/state`, body);
   }
 
   /**
@@ -1912,11 +1920,62 @@ class AutomationClient {
    * the automation's current version. Returns { run, cleared, other_runs,
    * truncated }.
    */
-  async clear(runId, { tasks = [], downstream = false, upstream = false, onlyFailed = false, past = false, future = false, start = '', end = '', reason = '', runOnLatest = false } = {}) {
+  async clear(runId, { tasks = [], downstream = false, upstream = false, onlyFailed = false, past = false, future = false, start = '', end = '', reason = '', runOnLatest = false, mapIndex } = {}) {
     const body = { tasks, downstream, upstream, only_failed: onlyFailed, past, future, reason, run_on_latest: runOnLatest };
     if (start) body.start = start;
     if (end) body.end = end;
+    // One instance of the one mapped task named.
+    if (mapIndex !== undefined && mapIndex !== null) body.map_index = checkMapIndex(mapIndex);
     return this._client._do('POST', `/apps/automation/api/runs/${esc(runId)}/clear`, body);
+  }
+
+  /** The caller's assets: data automations run on (Airflow's assets). */
+  async listAssets() {
+    const out = await this._client._do('GET', '/apps/automation/api/assets');
+    return (out && out.assets) || [];
+  }
+
+  /**
+   * Make an asset: kind 'data' (the default), or 'file'/'folder' with refId
+   * the managed file's or folder's ID, whose writes update it. A name the
+   * caller has is core's 409.
+   */
+  async createAsset(name, { uri = '', kind = '', refId = '' } = {}) {
+    const body = { name };
+    if (uri) body.uri = uri;
+    if (kind) body.kind = kind;
+    if (refId) body.ref_id = refId;
+    return this._client._do('POST', '/apps/automation/api/assets', body);
+  }
+
+  /** The caller's asset with its producers and consumers. */
+  async getAsset(assetId) {
+    return this._client._do('GET', `/apps/automation/api/assets/${esc(assetId)}`);
+  }
+
+  /** Delete the asset and its events; one an automation names is core's 409. */
+  async deleteAsset(assetId) {
+    await this._client._do('DELETE', `/apps/automation/api/assets/${esc(assetId)}`);
+  }
+
+  /**
+   * Record an update of the asset with data (a JSON object), keyed by
+   * idempotencyKey when given: the same key again returns the event it made,
+   * the key with other data is core's 409. Automations on the asset run on it.
+   */
+  async emitAssetEvent(assetId, data = null, { idempotencyKey = '' } = {}) {
+    const headers = idempotencyKey ? { [IDEMPOTENCY_KEY_HEADER]: idempotencyKey } : {};
+    return this._client._do('POST', `/apps/automation/api/assets/${esc(assetId)}/events`, data === null ? {} : { data }, { headers });
+  }
+
+  /** The asset's events, newest first: at most limit, before the event before. */
+  async listAssetEvents(assetId, { before = 0, limit = 0 } = {}) {
+    const q = new URLSearchParams();
+    if (before > 0) q.set('before', String(before));
+    if (limit > 0) q.set('limit', String(limit));
+    const query = q.toString();
+    const out = await this._client._do('GET', `/apps/automation/api/assets/${esc(assetId)}/events${query ? '?' + query : ''}`);
+    return (out && out.events) || [];
   }
 
   /**
@@ -2034,6 +2093,28 @@ class AutomationClient {
   /** The webhook: `enabled` and its `url`; never the secret. */
   async webhook(automationId) {
     return this._client._do('GET', `/apps/automation/api/automations/${esc(automationId)}/webhook`);
+  }
+
+  /**
+   * Answer task's approval in the run, through any node: { chosen: the
+   * options (one unless it is multiple), params: its form's values }.
+   * Resolves { run_id, task_id, try, output: { chosen, params,
+   * responded_by, responded_at, timedout, follow } }. Only a user it is
+   * assigned to, or the run's owner, may answer (core's 403); an answer it
+   * refuses is its 400; one already answered (the first answer wins) or no
+   * longer waiting its 409.
+   */
+  async respond(runId, task, { chosen, params } = {}) {
+    if (!Array.isArray(chosen) || chosen.length === 0) throw new TypeError('respond needs chosen: the options you choose');
+    const body = { chosen };
+    if (params !== undefined) body.params = params;
+    return this._client._do('POST', `/apps/automation/api/runs/${esc(runId)}/tasks/${esc(task)}/respond`, body);
+  }
+
+  /** The approvals waiting for your answer, across automations, oldest first. */
+  async listPendingApprovals() {
+    const out = await this._client._do('GET', '/apps/automation/api/approvals');
+    return (out && out.approvals) || [];
   }
 
   /**
