@@ -1780,6 +1780,58 @@ class AutomationClient {
   }
 
   /**
+   * The automation's newest runs, at most limit (core's default when 0),
+   * after skipping offset.
+   */
+  async listRuns(automationId, { limit = 0, offset = 0 } = {}) {
+    const q = new URLSearchParams();
+    if (limit > 0) q.set('limit', String(limit));
+    if (offset > 0) q.set('offset', String(offset));
+    const query = q.toString();
+    const out = await this._client._do('GET', `/apps/automation/api/automations/${esc(automationId)}/runs${query ? '?' + query : ''}`);
+    return (out && out.runs) || [];
+  }
+
+  /** Run a finished run again as its next try, from 'start' or 'failed'. */
+  async rerun(runId, from = 'start') {
+    return this._client._do('POST', `/apps/automation/api/runs/${esc(runId)}/rerun`, { from });
+  }
+
+  /**
+   * End a run still going as state ('failed', to cancel it, or 'success'):
+   * a running task ends in it (its call given up), a task waiting to start
+   * is skipped, and the run's timeline records who did it and why. A
+   * finished run is core's 409.
+   */
+  async setRunState(runId, state, reason = '') {
+    return this._client._do('POST', `/apps/automation/api/runs/${esc(runId)}/state`, { state, reason });
+  }
+
+  /**
+   * Mark task of the run 'success', 'failed' or 'skipped', with the tasks
+   * after it (downstream) or before it (upstream); the run goes on from it,
+   * or, finished, moves to its new end at the same try.
+   */
+  async setTaskState(runId, task, state, { downstream = false, upstream = false, reason = '' } = {}) {
+    return this._client._do('POST', `/apps/automation/api/runs/${esc(runId)}/tasks/${esc(task)}/state`,
+      { state, downstream, upstream, reason });
+  }
+
+  /**
+   * Give each task selected its next try, with its retries again: tasks
+   * (every task when empty), with the tasks after or before them, only the
+   * failed ones, in this run and, with past or future, in the automation's
+   * runs with an earlier or later logical time (within RFC 3339 start and
+   * end). Returns { run, cleared, other_runs, truncated }.
+   */
+  async clear(runId, { tasks = [], downstream = false, upstream = false, onlyFailed = false, past = false, future = false, start = '', end = '', reason = '' } = {}) {
+    const body = { tasks, downstream, upstream, only_failed: onlyFailed, past, future, reason };
+    if (start) body.start = start;
+    if (end) body.end = end;
+    return this._client._do('POST', `/apps/automation/api/runs/${esc(runId)}/clear`, body);
+  }
+
+  /**
    * Signal async job completion. Called from inside the background job.
    * result is any JSON value (object, array, string, number).
    * idempotencyKey, the Idempotency-Key of the call this completes, restricts
