@@ -1889,6 +1889,56 @@ class AutomationClient {
   }
 
   /**
+   * Backfill a range of a periodic automation's schedule: every slot from
+   * `from` to `to` (RFC 3339, both included, `to` not in the future) that has
+   * no run gets one, as the scheduler would have made it. `reprocess`
+   * 'failed' runs again the failed runs of the range, 'completed' every one
+   * that ended ('none' by default). `maxActiveRuns` bounds how many of its
+   * runs run at once, beside the automation's own (undefined: core's
+   * default, 10; 0: no bound of its own); `reverse` runs the newest slot
+   * first; `conf` is some of the automation's params, checked against them,
+   * every run of the backfill takes. Resolves to the backfill with its
+   * progress; a range that is not one rejects with core's 400, a second
+   * backfill while one is open with its 409.
+   */
+  async createBackfill(automationId, from, to, { reprocess = '', maxActiveRuns, reverse = false, conf } = {}) {
+    const body = { from, to, reverse };
+    if (reprocess) body.reprocess = reprocess;
+    if (maxActiveRuns !== undefined) body.max_active_runs = maxActiveRuns;
+    if (conf !== undefined) body.conf = conf;
+    return this._client._do('POST', `/apps/automation/api/automations/${esc(automationId)}/backfills`, body);
+  }
+
+  /** The automation's newest backfills, each with its state and progress. */
+  async listBackfills(automationId) {
+    return (await this._client._do('GET', `/apps/automation/api/automations/${esc(automationId)}/backfills`)) || [];
+  }
+
+  /** A backfill with its state and progress. */
+  async getBackfill(backfillId) {
+    return this._client._do('GET', `/apps/automation/api/backfills/${esc(backfillId)}`);
+  }
+
+  /**
+   * Cancel a backfill: no run of it starts after; each not started ends,
+   * marked failed; each started finishes. One completed rejects with core's
+   * 409.
+   */
+  async cancelBackfill(backfillId) {
+    return this._client._do('POST', `/apps/automation/api/backfills/${esc(backfillId)}/cancel`);
+  }
+
+  /** Pause a backfill: no run of it starts until it is unpaused. */
+  async pauseBackfill(backfillId) {
+    return this._client._do('POST', `/apps/automation/api/backfills/${esc(backfillId)}/pause`);
+  }
+
+  /** Let a paused backfill's runs start again. */
+  async unpauseBackfill(backfillId) {
+    return this._client._do('POST', `/apps/automation/api/backfills/${esc(backfillId)}/unpause`);
+  }
+
+  /**
    * Signal async job completion. Called from inside the background job.
    * result is any JSON value (object, array, string, number).
    * idempotencyKey, the Idempotency-Key of the call this completes, restricts
