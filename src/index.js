@@ -1912,6 +1912,55 @@ class AutomationClient {
     return this._client._do('POST', `/apps/automation/api/runs/${esc(runId)}/clear`, body);
   }
 
+  /** The caller's assets: data automations run on (Airflow's assets). */
+  async listAssets() {
+    const out = await this._client._do('GET', '/apps/automation/api/assets');
+    return (out && out.assets) || [];
+  }
+
+  /**
+   * Make an asset: kind 'data' (the default), or 'file'/'folder' with refId
+   * the managed file's or folder's ID, whose writes update it. A name the
+   * caller has is core's 409.
+   */
+  async createAsset(name, { uri = '', kind = '', refId = '' } = {}) {
+    const body = { name };
+    if (uri) body.uri = uri;
+    if (kind) body.kind = kind;
+    if (refId) body.ref_id = refId;
+    return this._client._do('POST', '/apps/automation/api/assets', body);
+  }
+
+  /** The caller's asset with its producers and consumers. */
+  async getAsset(assetId) {
+    return this._client._do('GET', `/apps/automation/api/assets/${esc(assetId)}`);
+  }
+
+  /** Delete the asset and its events; one an automation names is core's 409. */
+  async deleteAsset(assetId) {
+    await this._client._do('DELETE', `/apps/automation/api/assets/${esc(assetId)}`);
+  }
+
+  /**
+   * Record an update of the asset with data (a JSON object), keyed by
+   * idempotencyKey when given: the same key again returns the event it made,
+   * the key with other data is core's 409. Automations on the asset run on it.
+   */
+  async emitAssetEvent(assetId, data = null, { idempotencyKey = '' } = {}) {
+    const headers = idempotencyKey ? { [IDEMPOTENCY_KEY_HEADER]: idempotencyKey } : {};
+    return this._client._do('POST', `/apps/automation/api/assets/${esc(assetId)}/events`, data === null ? {} : { data }, { headers });
+  }
+
+  /** The asset's events, newest first: at most limit, before the event before. */
+  async listAssetEvents(assetId, { before = 0, limit = 0 } = {}) {
+    const q = new URLSearchParams();
+    if (before > 0) q.set('before', String(before));
+    if (limit > 0) q.set('limit', String(limit));
+    const query = q.toString();
+    const out = await this._client._do('GET', `/apps/automation/api/assets/${esc(assetId)}/events${query ? '?' + query : ''}`);
+    return (out && out.events) || [];
+  }
+
   /**
    * The automation's versions, newest first: { current, versions: [{ id,
    * version, created_by, created_at, runs }] }. Each create or edit that

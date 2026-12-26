@@ -257,7 +257,9 @@ const NODE_FIELDS = ['dependencies', 'retries', 'retryDelay', 'pool', 'poolSlots
   'group', 'teardownFor', 'onFailureFailRun',
   // Mapping: the list it is mapped over ("{{fetch.response.items}}"), and
   // how its waiting weight is made from priorityWeight.
-  'expandOver', 'weightRule'];
+  'expandOver', 'weightRule',
+  // The assets (by ID) the task updates when it succeeds.
+  'outlets'];
 // The names templates read a run's context by: no node may take one.
 const RESERVED_NODE_IDS = ['params', 'run', 'event', 'map'];
 // Weight rules (Airflow's): priority_weight plus every later task's
@@ -339,6 +341,7 @@ class DAGNode {
       retry_exponential_backoff: backoff(fields.retryExponentialBackoff),
       max_retry_delay: duration('max_retry_delay', fields.maxRetryDelay),
       execution_timeout: duration('execution_timeout', fields.executionTimeout),
+      outlets: strings('outlets', fields.outlets),
       metadata,
       ...authoring(nodeId, fields),
       ...mapping(nodeId, nodeType, metadata, fields),
@@ -459,13 +462,53 @@ class EventTrigger {
   }
 }
 
+/** Checks an asset condition: an asset ID, or {all|any: [conditions]}. */
+function assetCondition(what, c) {
+  if (typeof c === 'string') return text(what, c, { required: true });
+  const keys = c && typeof c === 'object' && !Array.isArray(c) ? Object.keys(c) : [];
+  if (keys.length !== 1 || !['all', 'any'].includes(keys[0])) {
+    throw new TypeError(`${what} must be an asset ID or {all|any: [...]}`);
+  }
+  const items = c[keys[0]];
+  if (!Array.isArray(items) || items.length === 0) throw new TypeError(`${what} must list its conditions`);
+  items.forEach((s, i) => assetCondition(`${what}.${keys[0]}[${i}]`, s));
+  return c;
+}
+
+/** Every one of conditions (asset IDs, allOf, anyOf) holds. */
+const allOf = (...conditions) => ({ all: conditions });
+/** One of conditions (asset IDs, allOf, anyOf) holds. */
+const anyOf = (...conditions) => ({ any: conditions });
+
+/**
+ * trigger_type 'asset': run once all of the conditions hold (every asset
+ * updated since the last run) or any does. batch says whether a run takes
+ * every pending event (true) or each event runs once (false); unset, a run
+ * per event when one asset updated alone is enough, else batched.
+ */
+class AssetTrigger {
+  constructor(opts = {}) {
+    checkKeys('AssetTrigger', opts, ['all', 'any', 'batch']);
+    const all = isSet(opts.all) && opts.all.length ? opts.all : undefined;
+    const any = isSet(opts.any) && opts.any.length ? opts.any : undefined;
+    if (!all === !any) throw new TypeError('an asset trigger takes all or any, one of them, non-empty');
+    assetCondition('asset trigger', all ? { all } : { any });
+    this._wire = compact({ all, any, batch: bool('batch', opts.batch) });
+  }
+
+  toJSON() {
+    return this._wire;
+  }
+}
+
 /** When an automation runs and how its runs are bounded. */
 class TriggerConfig {
   constructor(opts = {}) {
-    checkKeys('TriggerConfig', opts, ['periodic', 'event', 'retries', 'retryDelay', 'maxActiveRuns', 'sla', 'maxActiveTasks', 'dagrunTimeout']);
+    checkKeys('TriggerConfig', opts, ['periodic', 'event', 'asset', 'retries', 'retryDelay', 'maxActiveRuns', 'sla', 'maxActiveTasks', 'dagrunTimeout']);
     this._wire = compact({
       periodic: instance('periodic', opts.periodic, PeriodicTrigger),
       event: instance('event', opts.event, EventTrigger),
+      asset: instance('asset', opts.asset, AssetTrigger),
       retries: integer('retries', opts.retries, 0),
       retry_delay: duration('retry_delay', opts.retryDelay),
       max_active_runs: integer('max_active_runs', opts.maxActiveRuns, 0),
@@ -579,4 +622,5 @@ module.exports = {
   DAGNode, httpNode, sensorNode, PeriodicTrigger, EventTrigger, TriggerConfig, Param, DAGConfig, CreateAutomationRequest,
   Branch, branchNode, when, group, TRIGGER_RULES, COMPLETION_SKIPPED,
   WEIGHT_RULE_DOWNSTREAM, WEIGHT_RULE_UPSTREAM, WEIGHT_RULE_ABSOLUTE,
+  AssetTrigger, allOf, anyOf,
 };
