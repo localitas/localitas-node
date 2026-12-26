@@ -254,9 +254,43 @@ const NODE_FIELDS = ['dependencies', 'retries', 'retryDelay', 'pool', 'poolSlots
   'retryExponentialBackoff', 'maxRetryDelay', 'executionTimeout',
   // Authoring: the task group it is shown in, the setups it tears down,
   // whether its failure fails the run.
-  'group', 'teardownFor', 'onFailureFailRun'];
+  'group', 'teardownFor', 'onFailureFailRun',
+  // Mapping: the list it is mapped over ("{{fetch.response.items}}"), and
+  // how its waiting weight is made from priorityWeight.
+  'expandOver', 'weightRule'];
 // The names templates read a run's context by: no node may take one.
-const RESERVED_NODE_IDS = ['params', 'run', 'event'];
+const RESERVED_NODE_IDS = ['params', 'run', 'event', 'map'];
+// Weight rules (Airflow's): priority_weight plus every later task's
+// (downstream, core's default), every earlier task's (upstream), or alone.
+const WEIGHT_RULE_DOWNSTREAM = 'downstream';
+const WEIGHT_RULE_UPSTREAM = 'upstream';
+const WEIGHT_RULE_ABSOLUTE = 'absolute';
+const WEIGHT_RULES = [WEIGHT_RULE_DOWNSTREAM, WEIGHT_RULE_UPSTREAM, WEIGHT_RULE_ABSOLUTE];
+const OVER = /^\{\{(\w+)((?:\.\w+)*)\}\}$/;
+const MAP_REF = /\{\{map\.(\w+)/g;
+
+/** A task's mapping and weight rule, checked as core checks them. */
+function mapping(nodeId, nodeType, metadata, fields) {
+  const weightRule = isSet(fields.weightRule) ? oneOf('weight_rule', fields.weightRule, WEIGHT_RULES) : undefined;
+  const refs = [...JSON.stringify(metadata === undefined ? null : metadata).matchAll(MAP_REF)].map((m) => m[1]);
+  if (!isSet(fields.expandOver)) {
+    if (refs.length > 0) throw new TypeError(`${nodeId} reads {{map.${refs[0]}}} but is not mapped (expandOver)`);
+    return { weight_rule: weightRule };
+  }
+  const m = typeof fields.expandOver === 'string' ? OVER.exec(fields.expandOver) : null;
+  if (!m) {
+    throw new TypeError(`expandOver must be one template naming an upstream and a path into its output, as {{fetch.items}}; got ${JSON.stringify(fields.expandOver)}`);
+  }
+  if (!(fields.dependencies || []).includes(m[1])) {
+    throw new TypeError(`expandOver reads ${m[1]}, which is not a direct upstream of ${nodeId} (list it in its dependencies)`);
+  }
+  if (nodeType === 'branch' || nodeType === 'sensor') throw new TypeError(`a ${nodeType} cannot be mapped`);
+  if (isSet(fields.teardownFor)) throw new TypeError('a teardown cannot be mapped');
+  for (const r of refs) {
+    if (r !== 'index' && r !== 'item') throw new TypeError(`{{map.${r}}} is no map field; a mapped task reads {{map.index}} and {{map.item}}`);
+  }
+  return { expand: { over: fields.expandOver }, weight_rule: weightRule };
+}
 const PARAM_TYPES = ['string', 'integer', 'number', 'boolean', 'array', 'object'];
 const PARAM_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 
@@ -307,6 +341,7 @@ class DAGNode {
       execution_timeout: duration('execution_timeout', fields.executionTimeout),
       metadata,
       ...authoring(nodeId, fields),
+      ...mapping(nodeId, nodeType, metadata, fields),
     });
   }
 
@@ -543,4 +578,5 @@ module.exports = {
   AppCall, appCall, HTTPSettings, Sensor, eventSensor, timeSensor, fileSensor, pubsubSensor,
   DAGNode, httpNode, sensorNode, PeriodicTrigger, EventTrigger, TriggerConfig, Param, DAGConfig, CreateAutomationRequest,
   Branch, branchNode, when, group, TRIGGER_RULES, COMPLETION_SKIPPED,
+  WEIGHT_RULE_DOWNSTREAM, WEIGHT_RULE_UPSTREAM, WEIGHT_RULE_ABSOLUTE,
 };
