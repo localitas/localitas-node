@@ -71,3 +71,65 @@ describe('quota', () => {
     assert.strictEqual((await admin.setUserQuota(BOB_ID, null)).quota_set, false);
   });
 });
+
+/**
+ * A TCP proxy to a node that cuts the first connection sending it more than
+ * cutAfter bytes, as a dropped Wi-Fi cuts an upload mid-part.
+ */
+function cuttingProxy(nodeURL, cutAfter) {
+  const net = require('net');
+  const target = new URL(nodeURL);
+  const state = { cuts: 0 };
+  const server = net.createServer((client) => {
+    const upstream = net.connect(Number(target.port), target.hostname);
+    let sent = 0;
+    client.on('data', (b) => {
+      sent += b.length;
+      if (sent > cutAfter && state.cuts === 0) {
+        state.cuts += 1;
+        upstream.write(b.subarray(0, b.length - (sent - cutAfter)));
+        client.destroy();
+        upstream.destroy();
+        return;
+      }
+      upstream.write(b);
+    });
+    upstream.on('data', (b) => client.write(b));
+    client.on('error', () => upstream.destroy());
+    upstream.on('error', () => client.destroy());
+    client.on('close', () => upstream.end());
+    upstream.on('close', () => client.end());
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => {
+    state.url = `http://127.0.0.1:${server.address().port}`;
+    state.close = () => server.close();
+    resolve(state);
+  }));
+}
+
+describe('uploadFile', () => {
+  it('goes on from where core is after a part is cut off, and lands whole', async () => {
+    const crypto = require('crypto');
+    const data = crypto.randomBytes(20 * 1024 * 1024);
+    const name = `sdk-node-upload-${process.hrtime.bigint()}.bin`;
+    const proxy = await cuttingProxy(integNodeURL(1), 4 * 1024 * 1024);
+    after(() => proxy.close());
+    const node = await new LocalitasClient(proxy.url, INTEG_TOKEN).uploadFile('root', name, data);
+    assert.strictEqual(proxy.cuts, 1);
+    assert.deepStrictEqual([node.name, node.size], [name, data.length]);
+    const resp = await fetch(`${integNodeURL(2)}/apps/filesystem/api/nodes/${encodeURIComponent(node.id)}/content`, { headers: { Authorization: `Bearer ${INTEG_TOKEN}` } });
+    assert.ok(Buffer.from(await resp.arrayBuffer()).equals(data));
+  });
+
+  it('refuses a taken name unless renamed or replaced', async () => {
+    const name = `sdk-node-upload-taken-${process.hrtime.bigint()}.txt`;
+    const c = new LocalitasClient(integNodeURL(2), INTEG_TOKEN);
+    const first = await c.uploadFile('root', name, Buffer.from('first'));
+    await assert.rejects(c.uploadFile('root', name, Buffer.from('again')), (e) => e instanceof APIError && e.statusCode === 409);
+    const renamed = await c.uploadFile('root', name, Buffer.from('again'), { conflict: 'rename' });
+    assert.notStrictEqual(renamed.name, name);
+    const replaced = await c.uploadFile('root', name, Buffer.from('replaced'), { conflict: 'replace' });
+    assert.strictEqual(replaced.id, first.id);
+    assert.strictEqual(await content(integNodeURL(1), INTEG_TOKEN, first.id), 'replaced');
+  });
+});
