@@ -1112,6 +1112,18 @@ class LocalitasClient {
     return text ? parseJSON(text) : null;
   }
 
+  /** Call core with a text body of contentType and return the answer's body as text. */
+  async _doText(method, path, body = null, contentType = '') {
+    const opts = { method, headers: {} };
+    const bearer = await this._bearer();
+    if (bearer) opts.headers['Authorization'] = `Bearer ${bearer}`;
+    if (contentType) opts.headers['Content-Type'] = contentType;
+    if (body !== null) opts.body = body;
+    const { resp, text } = await send(method, this._url(path), opts);
+    if (!resp.ok) throw new APIError(method, path, resp.status, text);
+    return text;
+  }
+
   /**
    * Call a cache data endpoint and return the result of core's envelope.
    * Every string the cache is given is text: a body holding bytes, or a
@@ -1769,9 +1781,23 @@ class AutomationClient {
     return this._client._do('POST', '/apps/automation/api/automations', request);
   }
 
-  /** Trigger an automation and return the run. */
-  async trigger(automationId) {
-    return this._client._do('POST', `/apps/automation/api/automations/${automationId}/trigger`);
+  /**
+   * Trigger an automation and return the run. conf sets some of its params
+   * (an object); core checks it against them (APIError 400 naming what is
+   * wrong) and the run stores the params with their defaults under it, as
+   * its event_data. idempotencyKey names the run: the same trigger sent
+   * again makes no second run and returns the run the key made; the key
+   * with another conf is APIError 409.
+   */
+  async trigger(automationId, { conf, idempotencyKey, triggerInfo } = {}) {
+    let body = null;
+    if (conf !== undefined || triggerInfo) {
+      body = {};
+      if (triggerInfo) body.trigger_info = triggerInfo;
+      if (conf !== undefined) body.conf = conf;
+    }
+    const headers = idempotencyKey ? { [IDEMPOTENCY_KEY_HEADER]: idempotencyKey } : {};
+    return this._client._do('POST', `/apps/automation/api/automations/${encodeURIComponent(automationId)}/trigger`, body, { headers });
   }
 
   /** Get a run by ID. */
@@ -1822,10 +1848,12 @@ class AutomationClient {
    * (every task when empty), with the tasks after or before them, only the
    * failed ones, in this run and, with past or future, in the automation's
    * runs with an earlier or later logical time (within RFC 3339 start and
-   * end). Returns { run, cleared, other_runs, truncated }.
+   * end). A cleared run keeps the version it ran; runOnLatest moves it onto
+   * the automation's current version. Returns { run, cleared, other_runs,
+   * truncated }.
    */
-  async clear(runId, { tasks = [], downstream = false, upstream = false, onlyFailed = false, past = false, future = false, start = '', end = '', reason = '' } = {}) {
-    const body = { tasks, downstream, upstream, only_failed: onlyFailed, past, future, reason };
+  async clear(runId, { tasks = [], downstream = false, upstream = false, onlyFailed = false, past = false, future = false, start = '', end = '', reason = '', runOnLatest = false } = {}) {
+    const body = { tasks, downstream, upstream, only_failed: onlyFailed, past, future, reason, run_on_latest: runOnLatest };
     if (start) body.start = start;
     if (end) body.end = end;
     return this._client._do('POST', `/apps/automation/api/runs/${esc(runId)}/clear`, body);
@@ -1878,6 +1906,45 @@ class AutomationClient {
     const query = q.toString();
     const out = await this._client._do('GET', `/apps/automation/api/assets/${esc(assetId)}/events${query ? '?' + query : ''}`);
     return (out && out.events) || [];
+  }
+
+  /**
+   * The automation's versions, newest first: { current, versions: [{ id,
+   * version, created_by, created_at, runs }] }. Each create or edit that
+   * changed its DAG or trigger made the next one, and a run runs the
+   * version it was created on for its whole life.
+   */
+  async versions(automationId) {
+    return this._client._do('GET', `/apps/automation/api/automations/${esc(automationId)}/versions`);
+  }
+
+  /** One version with its dag_config and trigger_config: the code its runs ran. */
+  async version(automationId, version) {
+    return this._client._do('GET', `/apps/automation/api/automations/${esc(automationId)}/versions/${Number(version)}`);
+  }
+
+  /**
+   * What changed from one version to another: nodes_added, nodes_removed,
+   * nodes_changed (each field's path, before, after), trigger and dag
+   * changes, and same.
+   */
+  async diffVersions(automationId, fromVersion, toVersion) {
+    return this._client._do('GET', `/apps/automation/api/automations/${esc(automationId)}/versions/${Number(fromVersion)}/diff/${Number(toVersion)}`);
+  }
+
+  /** The automation as a YAML document, at version (0: as it is now): what importAutomation reads. */
+  async exportAutomation(automationId, { version = 0 } = {}) {
+    const path = `/apps/automation/api/automations/${esc(automationId)}/export${version ? `?version=${Number(version)}` : ''}`;
+    return this._client._doText('GET', path);
+  }
+
+  /**
+   * Create your automation from a YAML document as exportAutomation writes
+   * it, or update yours of that name (one left unchanged gets no new
+   * version); returns it at its current version.
+   */
+  async importAutomation(document) {
+    return parseJSON(await this._client._doText('POST', '/apps/automation/api/automations/import', document, 'application/yaml'));
   }
 
   /**
