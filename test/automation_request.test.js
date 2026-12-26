@@ -1,6 +1,6 @@
 const {
   LocalitasClient, CreateAutomationRequest, DAGConfig, DAGNode, TriggerConfig, PeriodicTrigger, EventTrigger,
-  HTTPSettings, Sensor, httpNode, sensorNode, appCall, eventSensor, timeSensor, fileSensor, pubsubSensor,
+  HTTPSettings, Sensor, httpNode, sensorNode, appCall, eventSensor, timeSensor, fileSensor, pubsubSensor, Param,
 } = require('../src/index');
 const fs = require('fs');
 const http = require('http');
@@ -28,14 +28,23 @@ function nightlySync() {
       retryDelay: '5m',
       maxActiveRuns: 2,
       sla: '2h',
+      maxActiveTasks: 3,
+      dagrunTimeout: '6h',
     }),
     dagConfig: new DAGConfig({
       dagId: 'nightly-sync',
       name: 'nightly-sync',
       description,
+      params: {
+        city: new Param('string', { default: 'Paris', maxLength: 40, description: 'where to sync' }),
+        days: new Param('integer', { default: 7, minimum: 1, maximum: 30 }),
+        mode: new Param('string', { default: 'full', enum: ['full', 'quick'] }),
+      },
       nodes: [
-        httpNode('fetch', 'any_node', new HTTPSettings({ app: appCall('weather', '/api/sync'), method: 'POST', deferrable: false }),
-          { retries: 2, retryDelay: '30s', pool: 'net', poolSlots: 2, triggerRule: 'all_success' }),
+        httpNode('fetch', 'any_node', new HTTPSettings({ app: appCall('weather', '/api/sync'), method: 'POST', deferrable: false,
+          body: { city: '{{params.city}}', days: '{{params.days}}' } }),
+        { retries: 2, retryDelay: '30s', pool: 'net', poolSlots: 2, triggerRule: 'all_success',
+          retryExponentialBackoff: 2, maxRetryDelay: '10m', executionTimeout: '2m' }),
         sensorNode('wait_event', 'any_node', eventSensor('invoice.paid', { timeout: '1h' }),
           { dependencies: ['fetch'], dependsOnPast: true, triggerRule: 'all_done' }),
         sensorNode('wait_time', 'any_node', timeSensor('15m'), { dependencies: ['fetch'] }),
