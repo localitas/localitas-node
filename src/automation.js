@@ -244,12 +244,28 @@ function pubsubSensor(channel, { match, cache, timeout } = {}) {
   return new Sensor('pubsub', { channel, match, cache, timeout });
 }
 
-const NODE_FIELDS = ['dependencies', 'retries', 'retryDelay', 'pool', 'poolSlots', 'priorityWeight', 'dependsOnPast', 'triggerRule'];
+const NODE_FIELDS = ['dependencies', 'retries', 'retryDelay', 'pool', 'poolSlots', 'priorityWeight', 'dependsOnPast', 'triggerRule',
+  'retryExponentialBackoff', 'maxRetryDelay', 'executionTimeout'];
+// The names templates read a run's context by: no node may take one.
+const RESERVED_NODE_IDS = ['params', 'run', 'event'];
+const PARAM_TYPES = ['string', 'integer', 'number', 'boolean', 'array', 'object'];
+const PARAM_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+
+function backoff(value) {
+  if (!isSet(value)) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value) || (value !== 0 && (value < 1 || value > 10))) {
+    throw new RangeError(`retry_exponential_backoff must be 0 or from 1 to 10, got ${value}`);
+  }
+  return value || undefined;
+}
 
 /** A DAG task. Built by httpNode and sensorNode. */
 class DAGNode {
   constructor(nodeId, nodeType, strategy, metadata, fields = {}) {
     checkKeys('DAGNode', fields, NODE_FIELDS);
+    if (RESERVED_NODE_IDS.includes(nodeId)) {
+      throw new RangeError(`node id ${JSON.stringify(nodeId)} is reserved: templates read the run's ${nodeId} as {{${nodeId}.<name>}}`);
+    }
     this._wire = compact({
       node_id: text('node id', nodeId, { required: true }),
       node_type: text('node type', nodeType, { required: true }),
@@ -262,6 +278,9 @@ class DAGNode {
       priority_weight: integer('priority_weight', fields.priorityWeight),
       depends_on_past: bool('depends_on_past', fields.dependsOnPast) ? true : undefined,
       trigger_rule: isSet(fields.triggerRule) ? oneOf('trigger_rule', fields.triggerRule, TRIGGER_RULES) : undefined,
+      retry_exponential_backoff: backoff(fields.retryExponentialBackoff),
+      max_retry_delay: duration('max_retry_delay', fields.maxRetryDelay),
+      execution_timeout: duration('execution_timeout', fields.executionTimeout),
       metadata,
     });
   }
@@ -326,7 +345,7 @@ class EventTrigger {
 /** When an automation runs and how its runs are bounded. */
 class TriggerConfig {
   constructor(opts = {}) {
-    checkKeys('TriggerConfig', opts, ['periodic', 'event', 'retries', 'retryDelay', 'maxActiveRuns', 'sla']);
+    checkKeys('TriggerConfig', opts, ['periodic', 'event', 'retries', 'retryDelay', 'maxActiveRuns', 'sla', 'maxActiveTasks', 'dagrunTimeout']);
     this._wire = compact({
       periodic: instance('periodic', opts.periodic, PeriodicTrigger),
       event: instance('event', opts.event, EventTrigger),
@@ -334,6 +353,8 @@ class TriggerConfig {
       retry_delay: duration('retry_delay', opts.retryDelay),
       max_active_runs: integer('max_active_runs', opts.maxActiveRuns, 0),
       sla: duration('sla', opts.sla),
+      max_active_tasks: integer('max_active_tasks', opts.maxActiveTasks, 0, 1000),
+      dagrun_timeout: duration('dagrun_timeout', opts.dagrunTimeout),
     });
   }
 
@@ -342,13 +363,59 @@ class TriggerConfig {
   }
 }
 
-/** An automation's DAG: its id, name (the id when unset) and DAGNodes. */
+/**
+ * One param of a DAG, a JSON-Schema subset core checks a run's conf
+ * against: its type, its default, the values it may take (enum; minimum and
+ * maximum for numbers; minLength, maxLength and pattern, RE2, for strings),
+ * and required (with no default, a run triggered by hand must give it).
+ */
+class Param {
+  constructor(type, opts = {}) {
+    checkKeys('Param', opts, ['default', 'enum', 'minimum', 'maximum', 'minLength', 'maxLength', 'pattern', 'required', 'description']);
+    if (isSet(opts.enum) && !Array.isArray(opts.enum)) {
+      throw new TypeError('param enum must be an array');
+    }
+    for (const bound of ['minimum', 'maximum']) {
+      if (isSet(opts[bound]) && (typeof opts[bound] !== 'number' || !Number.isFinite(opts[bound]))) {
+        throw new TypeError(`param ${bound} must be a number`);
+      }
+    }
+    this._wire = compact({
+      type: oneOf('param type', type, PARAM_TYPES),
+      default: opts.default,
+      enum: opts.enum,
+      minimum: opts.minimum,
+      maximum: opts.maximum,
+      min_length: integer('min_length', opts.minLength, 0),
+      max_length: integer('max_length', opts.maxLength, 0),
+      pattern: text('pattern', opts.pattern),
+      required: bool('required', opts.required) ? true : undefined,
+      description: text('description', opts.description),
+    });
+  }
+
+  toJSON() {
+    return this._wire;
+  }
+}
+
+/** An automation's DAG: its id, name (the id when unset), DAGNodes, and the
+ *  params each run is given ({name: Param}), read as {{params.<name>}}. */
 class DAGConfig {
   constructor(opts = {}) {
-    checkKeys('DAGConfig', opts, ['dagId', 'name', 'description', 'nodes']);
+    checkKeys('DAGConfig', opts, ['dagId', 'name', 'description', 'nodes', 'params']);
     const nodes = opts.nodes || [];
     if (!Array.isArray(nodes) || nodes.some((n) => !(n instanceof DAGNode))) {
       throw new TypeError('DAGConfig nodes must be DAGNodes (httpNode, sensorNode)');
+    }
+    const params = object('params', opts.params);
+    for (const [name, p] of Object.entries(params || {})) {
+      if (!PARAM_NAME.test(name)) {
+        throw new RangeError(`param ${JSON.stringify(name)}: a name is a letter or _ then letters, digits or _`);
+      }
+      if (!(p instanceof Param)) {
+        throw new TypeError(`param ${name} must be a Param`);
+      }
     }
     const dagId = text('dag_id', opts.dagId, { required: true });
     this._wire = compact({
@@ -356,6 +423,7 @@ class DAGConfig {
       name: text('dag name', opts.name) || dagId,
       description: text('dag description', opts.description),
       nodes,
+      params: params && Object.keys(params).length > 0 ? params : undefined,
     });
   }
 
@@ -387,5 +455,5 @@ class CreateAutomationRequest {
 
 module.exports = {
   AppCall, appCall, HTTPSettings, Sensor, eventSensor, timeSensor, fileSensor, pubsubSensor,
-  DAGNode, httpNode, sensorNode, PeriodicTrigger, EventTrigger, TriggerConfig, DAGConfig, CreateAutomationRequest,
+  DAGNode, httpNode, sensorNode, PeriodicTrigger, EventTrigger, TriggerConfig, Param, DAGConfig, CreateAutomationRequest,
 };

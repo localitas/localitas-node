@@ -1086,11 +1086,11 @@ class LocalitasClient {
 
   // ── Transport ──────────────────────────────────────────────
 
-  async _do(method, path, body = null, { signal } = {}) {
+  async _do(method, path, body = null, { signal, headers = {} } = {}) {
     const url = this._url(path);
     const opts = {
       method,
-      headers: {},
+      headers: { ...headers },
       signal,
     };
 
@@ -1781,9 +1781,23 @@ class AutomationClient {
     return this._client._do('POST', '/apps/automation/api/automations', request);
   }
 
-  /** Trigger an automation and return the run. */
-  async trigger(automationId) {
-    return this._client._do('POST', `/apps/automation/api/automations/${automationId}/trigger`);
+  /**
+   * Trigger an automation and return the run. conf sets some of its params
+   * (an object); core checks it against them (APIError 400 naming what is
+   * wrong) and the run stores the params with their defaults under it, as
+   * its event_data. idempotencyKey names the run: the same trigger sent
+   * again makes no second run and returns the run the key made; the key
+   * with another conf is APIError 409.
+   */
+  async trigger(automationId, { conf, idempotencyKey, triggerInfo } = {}) {
+    let body = null;
+    if (conf !== undefined || triggerInfo) {
+      body = {};
+      if (triggerInfo) body.trigger_info = triggerInfo;
+      if (conf !== undefined) body.conf = conf;
+    }
+    const headers = idempotencyKey ? { [IDEMPOTENCY_KEY_HEADER]: idempotencyKey } : {};
+    return this._client._do('POST', `/apps/automation/api/automations/${encodeURIComponent(automationId)}/trigger`, body, { headers });
   }
 
   /** Get a run by ID. */
