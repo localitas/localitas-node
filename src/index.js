@@ -1278,6 +1278,12 @@ function esc(s) {
   return encodeURIComponent(String(s));
 }
 
+/** A mapped task instance's index: an integer from 0. */
+function checkMapIndex(i) {
+  if (!Number.isInteger(i) || i < 0) throw new RangeError(`mapIndex must be an instance's index from 0, got ${JSON.stringify(i)}`);
+  return i;
+}
+
 /**
  * Whether an upload's request answered status is tried again: 409, a wrong
  * offset or the upload still held by an earlier request that has not let go
@@ -1836,11 +1842,13 @@ class AutomationClient {
   /**
    * Mark task of the run 'success', 'failed' or 'skipped', with the tasks
    * after it (downstream) or before it (upstream); the run goes on from it,
-   * or, finished, moves to its new end at the same try.
+   * or, finished, moves to its new end at the same try. A mapped task's
+   * mark is each instance's, or with mapIndex the one instance's.
    */
-  async setTaskState(runId, task, state, { downstream = false, upstream = false, reason = '' } = {}) {
-    return this._client._do('POST', `/apps/automation/api/runs/${esc(runId)}/tasks/${esc(task)}/state`,
-      { state, downstream, upstream, reason });
+  async setTaskState(runId, task, state, { downstream = false, upstream = false, reason = '', mapIndex } = {}) {
+    const body = { state, downstream, upstream, reason };
+    if (mapIndex !== undefined && mapIndex !== null) body.map_index = checkMapIndex(mapIndex);
+    return this._client._do('POST', `/apps/automation/api/runs/${esc(runId)}/tasks/${esc(task)}/state`, body);
   }
 
   /**
@@ -1852,10 +1860,12 @@ class AutomationClient {
    * the automation's current version. Returns { run, cleared, other_runs,
    * truncated }.
    */
-  async clear(runId, { tasks = [], downstream = false, upstream = false, onlyFailed = false, past = false, future = false, start = '', end = '', reason = '', runOnLatest = false } = {}) {
+  async clear(runId, { tasks = [], downstream = false, upstream = false, onlyFailed = false, past = false, future = false, start = '', end = '', reason = '', runOnLatest = false, mapIndex } = {}) {
     const body = { tasks, downstream, upstream, only_failed: onlyFailed, past, future, reason, run_on_latest: runOnLatest };
     if (start) body.start = start;
     if (end) body.end = end;
+    // One instance of the one mapped task named.
+    if (mapIndex !== undefined && mapIndex !== null) body.map_index = checkMapIndex(mapIndex);
     return this._client._do('POST', `/apps/automation/api/runs/${esc(runId)}/clear`, body);
   }
 
