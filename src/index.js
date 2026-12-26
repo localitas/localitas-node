@@ -871,6 +871,18 @@ class LocalitasClient {
     return ((await this._do('POST', '/apps/filesystem/api/shares', body)) || {}).shared || 0;
   }
 
+  /**
+   * Add item itemId, a file or folder shared with the caller, to their own
+   * files: a link in folder parentId ('root'), named name (the item's own
+   * name when ''), named apart where the name is taken. The link grants
+   * nothing: it leads only as far as the share does, and is not listed once
+   * the share ends. Resolves to the link (its target_kind the item's kind).
+   */
+  async addToMyFiles(itemId, { parentId = 'root', name = '' } = {}) {
+    if (!name) name = (await this._do('GET', `/apps/filesystem/api/nodes/${esc(itemId)}`)).name;
+    return this._do('POST', '/apps/filesystem/api/nodes', { kind: 'link', parent_id: parentId, name, target_id: itemId, conflict: 'rename' });
+  }
+
   /** The ID of every user in group groupId, those of the groups it holds too, however deep. */
   async groupMemberIds(groupId) {
     return ((await this._do('GET', `/api/groups/${esc(groupId)}/members`)) || {}).user_ids || [];

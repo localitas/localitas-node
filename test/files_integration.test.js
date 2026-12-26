@@ -92,3 +92,13 @@ describe('shareItems', () => {
     assert.deepStrictEqual(ids.sort(), ['01KCN0000000000000000000A1', '01KCN0000000000000000000B2', '01KCN0000000000000000000C3']);
   });
 });
+
+describe('addToMyFiles', () => {
+  it('adds a share to bob\'s files, read through the link', async () => {
+    const item = await upload(integNodeURL(1), INTEG_TOKEN, `sdk-node-add-${process.hrtime.bigint()}.txt`, 'shared bytes');
+    await new LocalitasClient(integNodeURL(2), INTEG_TOKEN).shareItems([item.id], 'read', { userId: BOB_ID });
+    const link = await new LocalitasClient(integNodeURL(1), BOB_TOKEN).addToMyFiles(item.id);
+    assert.deepStrictEqual([link.kind, link.link_target_id, link.target_kind, link.name], ['link', item.id, 'file', item.name]);
+    assert.strictEqual(await content(integNodeURL(2), BOB_TOKEN, link.id), 'shared bytes');
+  });
+});
