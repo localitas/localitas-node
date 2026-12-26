@@ -857,6 +857,97 @@ class LocalitasClient {
     return this._do('POST', `/apps/filesystem/api/nodes/${esc(id)}/copy`, { parent_id: parentId, name, replace });
   }
 
+  /**
+   * Upload src (a path, or the bytes as a Buffer or Uint8Array) into folder
+   * parentId ('root' for the root) as name, as a resumable upload (tus 1.0,
+   * /apps/filesystem/api/uploads): chunkBytes a request, and after a part
+   * that failed (a dropped connection, a node restarting) from where core
+   * says the upload is, up to retries times a part. Resolves to the file's
+   * node. conflict is what a taken name does: 'fail' (the default, a 409),
+   * 'rename' or 'replace'. Refusals reject with APIError: 413 past
+   * core.apps.filesystem.upload.max_bytes, 507 past the quota or a full
+   * disk, 409 a taken name, 404 a folder the caller cannot see or an upload
+   * whose node is gone.
+   * @param {string} parentId
+   * @param {string} name
+   * @param {string|Uint8Array} src
+   * @param {{conflict?: string, chunkBytes?: number, retries?: number}} [opts]
+   * @returns {Promise<object>}
+   */
+  async uploadFile(parentId, name, src, { conflict = '', chunkBytes = 8 << 20, retries = 5 } = {}) {
+    const fs = require('fs');
+    let size;
+    let readPart;
+    let fd = null;
+    if (typeof src === 'string') {
+      fd = fs.openSync(src, 'r');
+      size = fs.fstatSync(fd).size;
+      readPart = (offset, n) => {
+        const buf = Buffer.alloc(n);
+        const got = fs.readSync(fd, buf, 0, n, offset);
+        return buf.subarray(0, got);
+      };
+    } else {
+      const bytes = Buffer.from(src.buffer ? src.buffer.slice(src.byteOffset, src.byteOffset + src.byteLength) : src);
+      size = bytes.length;
+      readPart = (offset, n) => bytes.subarray(offset, offset + n);
+    }
+    const b64 = (v) => Buffer.from(v, 'utf8').toString('base64');
+    const meta = [`parent_id ${b64(parentId)}`, `name ${b64(name)}`];
+    if (conflict) meta.push(`conflict ${b64(conflict)}`);
+    const base = '/apps/filesystem/api/uploads';
+    try {
+      let r = await this._tus('POST', base, null, { 'Upload-Length': String(size), 'Upload-Metadata': meta.join(',') });
+      if (r.status !== 201) throw new APIError('POST', base, r.status, r.text);
+      const at = r.headers.get('location') || '';
+      if (!at.startsWith(base + '/')) throw new Error(`upload ${name}: core named the upload ${JSON.stringify(at)}`);
+      let offset = 0;
+      let failed = 0;
+      for (;;) {
+        const part = readPart(offset, Math.min(chunkBytes, size - offset));
+        r = null;
+        try {
+          r = await this._tus('PATCH', at, part, { 'Content-Type': 'application/offset+octet-stream', 'Upload-Offset': String(offset) });
+        } catch (e) {
+          if (!(e instanceof TransportError)) throw e;
+        }
+        if (r && r.status === 204) {
+          offset = Number(r.headers.get('upload-offset'));
+          failed = 0;
+          if (offset >= size) return this._do('GET', `/apps/filesystem/api/nodes/${esc(r.headers.get('localitas-node-id') || '')}`);
+          continue;
+        }
+        if (r && r.status !== 409 && r.status < 500) throw new APIError('PATCH', at, r.status, r.text);
+        failed += 1;
+        if (failed > retries) throw new APIError('PATCH', at, r ? r.status : 0, `the part kept failing (${failed} times)`);
+        await new Promise((resolve) => setTimeout(resolve, 500 * failed));
+        let head;
+        try {
+          head = await this._tus('HEAD', at, null, {});
+        } catch (e) {
+          if (e instanceof TransportError) continue;
+          throw e;
+        }
+        if (head.status !== 200) throw new APIError('HEAD', at, head.status, 'the upload is gone; start it again');
+        offset = Number(head.headers.get('upload-offset'));
+      }
+    } finally {
+      if (fd !== null) fs.closeSync(fd);
+    }
+  }
+
+  /** One tus request: its status, headers and text, an HTTP error included. */
+  async _tus(method, path, body, headers) {
+    const url = this._url(path);
+    const h = { 'Tus-Resumable': '1.0.0', ...headers };
+    const bearer = await this._bearer();
+    if (bearer) h['Authorization'] = `Bearer ${bearer}`;
+    const opts = { headers: h };
+    if (body !== null) opts.body = body;
+    const { resp, text } = await send(method, url, opts);
+    return { status: resp.status, headers: resp.headers, text };
+  }
+
   /** The caller's storage use and quota: { used_bytes, quota_bytes (0 unlimited), quota_set (false: the default) }. */
   async quota() {
     return this._do('GET', '/apps/filesystem/api/quota');
