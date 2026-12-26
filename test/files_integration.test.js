@@ -133,3 +133,34 @@ describe('uploadFile', () => {
     assert.strictEqual(await content(integNodeURL(1), INTEG_TOKEN, first.id), 'replaced');
   });
 });
+
+describe('shareItems', () => {
+  it('shares items together or not at all', async () => {
+    const stamp = process.hrtime.bigint();
+    const alice = new LocalitasClient(integNodeURL(2), INTEG_TOKEN);
+    const a = await upload(integNodeURL(1), INTEG_TOKEN, `sdk-node-share-a-${stamp}.txt`, 'a');
+    const b = await upload(integNodeURL(1), INTEG_TOKEN, `sdk-node-share-b-${stamp}.txt`, 'b');
+    assert.strictEqual(await alice.shareItems([a.id, b.id], 'read', { userId: BOB_ID }), 2);
+    assert.strictEqual(await content(integNodeURL(1), BOB_TOKEN, b.id), 'b');
+    const c = await upload(integNodeURL(1), INTEG_TOKEN, `sdk-node-share-c-${stamp}.txt`, 'c');
+    const bobs = await upload(integNodeURL(1), BOB_TOKEN, `sdk-node-share-bobs-${stamp}.txt`, 'bob');
+    await assert.rejects(alice.shareItems([c.id, bobs.id], 'read', { userId: BOB_ID }), (e) => e instanceof APIError && e.statusCode >= 400 && e.statusCode < 500);
+    const resp = await fetch(`${integNodeURL(1)}/apps/filesystem/api/nodes/${encodeURIComponent(c.id)}/content`, { headers: { Authorization: `Bearer ${BOB_TOKEN}` } });
+    assert.strictEqual(resp.status, 404);
+  });
+
+  it('lists a nested group whole', async () => {
+    const ids = await new LocalitasClient(integNodeURL(1), INTEG_TOKEN).groupMemberIds('01KCN0000000000000000000V5');
+    assert.deepStrictEqual(ids.sort(), ['01KCN0000000000000000000A1', '01KCN0000000000000000000B2', '01KCN0000000000000000000C3']);
+  });
+});
+
+describe('addToMyFiles', () => {
+  it('adds a share to bob\'s files, read through the link', async () => {
+    const item = await upload(integNodeURL(1), INTEG_TOKEN, `sdk-node-add-${process.hrtime.bigint()}.txt`, 'shared bytes');
+    await new LocalitasClient(integNodeURL(2), INTEG_TOKEN).shareItems([item.id], 'read', { userId: BOB_ID });
+    const link = await new LocalitasClient(integNodeURL(1), BOB_TOKEN).addToMyFiles(item.id);
+    assert.deepStrictEqual([link.kind, link.link_target_id, link.target_kind, link.name], ['link', item.id, 'file', item.name]);
+    assert.strictEqual(await content(integNodeURL(2), BOB_TOKEN, link.id), 'shared bytes');
+  });
+});

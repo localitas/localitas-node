@@ -948,6 +948,37 @@ class LocalitasClient {
     return { status: resp.status, headers: resp.headers, text };
   }
 
+  /**
+   * Share every item of itemIds with userId or groupId (one of them) at
+   * level ('read', 'write' or 'admin'), all or nothing: one the caller may
+   * not manage refuses them all (403, naming it), as do the grantee's own
+   * item or one in the trash (400). notify (true) tells the people a share
+   * is newly made with. Resolves to how many were shared.
+   */
+  async shareItems(itemIds, level, { userId = '', groupId = '', notify = true } = {}) {
+    const body = { item_ids: itemIds, level, notify };
+    if (userId) body.user_id = userId;
+    if (groupId) body.group_id = groupId;
+    return ((await this._do('POST', '/apps/filesystem/api/shares', body)) || {}).shared || 0;
+  }
+
+  /**
+   * Add item itemId, a file or folder shared with the caller, to their own
+   * files: a link in folder parentId ('root'), named name (the item's own
+   * name when ''), named apart where the name is taken. The link grants
+   * nothing: it leads only as far as the share does, and is not listed once
+   * the share ends. Resolves to the link (its target_kind the item's kind).
+   */
+  async addToMyFiles(itemId, { parentId = 'root', name = '' } = {}) {
+    if (!name) name = (await this._do('GET', `/apps/filesystem/api/nodes/${esc(itemId)}`)).name;
+    return this._do('POST', '/apps/filesystem/api/nodes', { kind: 'link', parent_id: parentId, name, target_id: itemId, conflict: 'rename' });
+  }
+
+  /** The ID of every user in group groupId, those of the groups it holds too, however deep. */
+  async groupMemberIds(groupId) {
+    return ((await this._do('GET', `/api/groups/${esc(groupId)}/members`)) || {}).user_ids || [];
+  }
+
   /** The caller's storage use and quota: { used_bytes, quota_bytes (0 unlimited), quota_set (false: the default) }. */
   async quota() {
     return this._do('GET', '/apps/filesystem/api/quota');
