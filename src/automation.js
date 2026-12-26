@@ -244,7 +244,7 @@ function pubsubSensor(channel, { match, cache, timeout } = {}) {
   return new Sensor('pubsub', { channel, match, cache, timeout });
 }
 
-const NODE_FIELDS = ['dependencies', 'retries', 'retryDelay', 'pool', 'poolSlots', 'priorityWeight', 'dependsOnPast', 'triggerRule'];
+const NODE_FIELDS = ['dependencies', 'retries', 'retryDelay', 'pool', 'poolSlots', 'priorityWeight', 'dependsOnPast', 'triggerRule', 'outlets'];
 
 /** A DAG task. Built by httpNode and sensorNode. */
 class DAGNode {
@@ -262,6 +262,7 @@ class DAGNode {
       priority_weight: integer('priority_weight', fields.priorityWeight),
       depends_on_past: bool('depends_on_past', fields.dependsOnPast) ? true : undefined,
       trigger_rule: isSet(fields.triggerRule) ? oneOf('trigger_rule', fields.triggerRule, TRIGGER_RULES) : undefined,
+      outlets: strings('outlets', fields.outlets),
       metadata,
     });
   }
@@ -323,13 +324,53 @@ class EventTrigger {
   }
 }
 
+/** Checks an asset condition: an asset ID, or {all|any: [conditions]}. */
+function assetCondition(what, c) {
+  if (typeof c === 'string') return text(what, c, { required: true });
+  const keys = c && typeof c === 'object' && !Array.isArray(c) ? Object.keys(c) : [];
+  if (keys.length !== 1 || !['all', 'any'].includes(keys[0])) {
+    throw new TypeError(`${what} must be an asset ID or {all|any: [...]}`);
+  }
+  const items = c[keys[0]];
+  if (!Array.isArray(items) || items.length === 0) throw new TypeError(`${what} must list its conditions`);
+  items.forEach((s, i) => assetCondition(`${what}.${keys[0]}[${i}]`, s));
+  return c;
+}
+
+/** Every one of conditions (asset IDs, allOf, anyOf) holds. */
+const allOf = (...conditions) => ({ all: conditions });
+/** One of conditions (asset IDs, allOf, anyOf) holds. */
+const anyOf = (...conditions) => ({ any: conditions });
+
+/**
+ * trigger_type 'asset': run once all of the conditions hold (every asset
+ * updated since the last run) or any does. batch says whether a run takes
+ * every pending event (true) or each event runs once (false); unset, a run
+ * per event when one asset updated alone is enough, else batched.
+ */
+class AssetTrigger {
+  constructor(opts = {}) {
+    checkKeys('AssetTrigger', opts, ['all', 'any', 'batch']);
+    const all = isSet(opts.all) && opts.all.length ? opts.all : undefined;
+    const any = isSet(opts.any) && opts.any.length ? opts.any : undefined;
+    if (!all === !any) throw new TypeError('an asset trigger takes all or any, one of them, non-empty');
+    assetCondition('asset trigger', all ? { all } : { any });
+    this._wire = compact({ all, any, batch: bool('batch', opts.batch) });
+  }
+
+  toJSON() {
+    return this._wire;
+  }
+}
+
 /** When an automation runs and how its runs are bounded. */
 class TriggerConfig {
   constructor(opts = {}) {
-    checkKeys('TriggerConfig', opts, ['periodic', 'event', 'retries', 'retryDelay', 'maxActiveRuns', 'sla']);
+    checkKeys('TriggerConfig', opts, ['periodic', 'event', 'asset', 'retries', 'retryDelay', 'maxActiveRuns', 'sla']);
     this._wire = compact({
       periodic: instance('periodic', opts.periodic, PeriodicTrigger),
       event: instance('event', opts.event, EventTrigger),
+      asset: instance('asset', opts.asset, AssetTrigger),
       retries: integer('retries', opts.retries, 0),
       retry_delay: duration('retry_delay', opts.retryDelay),
       max_active_runs: integer('max_active_runs', opts.maxActiveRuns, 0),
@@ -388,4 +429,5 @@ class CreateAutomationRequest {
 module.exports = {
   AppCall, appCall, HTTPSettings, Sensor, eventSensor, timeSensor, fileSensor, pubsubSensor,
   DAGNode, httpNode, sensorNode, PeriodicTrigger, EventTrigger, TriggerConfig, DAGConfig, CreateAutomationRequest,
+  AssetTrigger, allOf, anyOf,
 };
