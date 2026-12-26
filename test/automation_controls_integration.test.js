@@ -149,6 +149,60 @@ async function main() {
     }
   });
 
+  await test('a backfill runs its range once each, and a cancel ends the rest', async () => {
+    const n1 = new LocalitasClient(integNodeURL(1)).withToken(INTEG_TOKEN);
+    const n2 = new LocalitasClient(integNodeURL(2)).withToken(INTEG_TOKEN);
+    const hour = new Date();
+    hour.setUTCMinutes(0, 0, 0);
+    const ago = (n) => new Date(hour.getTime() - n * 3600000).toISOString().replace('.000Z', 'Z');
+    const hourly = async (prefix, ep) => {
+      const name = `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      return n1._do('POST', '/apps/automation/api/automations', {
+        name, description: 'node sdk backfill test', trigger_type: 'periodic', is_enabled: true,
+        trigger_config: { periodic: { schedule: '0 * * * *', timezone: 'UTC' } },
+        dag_config: { dag_id: name, name, description: '', nodes: [
+          { node_id: 'work', node_type: 'http-api', execution_strategy: 'any_node', metadata: { url: `${ep.url}/work`, method: 'POST', max_retries: 0, timeout_ms: 600000 } },
+        ] },
+      });
+    };
+    const backfillRuns = async (id) => (await n2.automation().listRuns(id, { limit: 50 })).filter((r) => r.triggered_by === 'backfill');
+    const ran = await heldEndpoint();
+    ran.release();
+    const held = await heldEndpoint();
+    const autos = [];
+    try {
+      const auto = await hourly('node_backfill', ran);
+      autos.push(auto);
+      const b = await n1.automation().createBackfill(auto.id, ago(3), ago(1), { maxActiveRuns: 1, reverse: true });
+      assert.deepStrictEqual([b.state, b.progress.slots, b.max_active_runs, b.reverse], ['running', 3, 1, true]);
+      const runs = await backfillRuns(auto.id);
+      assert.strictEqual(runs.length, 3);
+      for (const r of runs) {
+        assert.strictEqual((await n2.automation().waitForRun(r.id, { timeout: 120000 })).status, 'completed');
+      }
+      const got = await n2.automation().getBackfill(b.id);
+      assert.deepStrictEqual([got.progress.completed, got.progress.made], [3, 3]);
+      assert.deepStrictEqual((await n2.automation().listBackfills(auto.id)).map((x) => x.id), [b.id]);
+
+      const cancelled = await hourly('node_backfill_cancel', held);
+      autos.push(cancelled);
+      const cb = await n1.automation().createBackfill(cancelled.id, ago(4), ago(1), { maxActiveRuns: 1 });
+      await held.calls.wait("the first run's call");
+      assert.strictEqual((await n2.automation().pauseBackfill(cb.id)).state, 'paused');
+      assert.strictEqual((await n2.automation().unpauseBackfill(cb.id)).state, 'running');
+      const after = await n2.automation().cancelBackfill(cb.id);
+      assert.deepStrictEqual([after.state, after.progress.failed], ['cancelled', 3]);
+      held.release();
+      const ends = [];
+      for (const r of await backfillRuns(cancelled.id)) ends.push((await n2.automation().waitForRun(r.id, { timeout: 120000 })).status);
+      assert.deepStrictEqual(ends.sort(), ['completed', 'failed', 'failed', 'failed']);
+    } finally {
+      for (const a of autos) await n1._do('DELETE', `/apps/automation/api/automations/${a.id}`);
+      await ran.close();
+      await held.close();
+    }
+  });
+
   console.log(`\nResults: ${passed} passed, ${failed} failed`);
   process.exit(failed > 0 ? 1 : 0);
 }
