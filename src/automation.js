@@ -377,6 +377,90 @@ function branchNode(id, strategy, branch, fields = {}) {
   return new DAGNode(id, 'branch', strategy, instance('branchNode branch', branch, Branch, { required: true }), fields);
 }
 
+const RUN_ENDS = ['completed', 'failed'];
+const ON_PARENT_ENDS = ['terminate', 'abandon'];
+const DEADLINE_REFERENCES = ['queued_at', 'logical_time', 'started_at'];
+
+function runEnds(what, value) {
+  const states = strings(what, value);
+  if (!states) return undefined;
+  states.forEach((s) => oneOf(what, s, RUN_ENDS));
+  if (new Set(states).size !== states.length) throw new TypeError(`${what} names a state twice`);
+  return states;
+}
+
+/** A run_automation task's settings: the automation whose run it starts
+ *  (automationId, the same owner's), its conf (that automation's params;
+ *  strings may be templates, one that is a single template takes the value
+ *  it names), and, with wait, the ends of that run that let the task succeed
+ *  (allowedStates, default completed) or fail it (failedStates, default
+ *  failed), how long it waits (timeout), and whether that run is marked
+ *  failed when the task ends first (onParentEnd 'terminate', the default)
+ *  or left to go on ('abandon'). */
+class RunAutomation {
+  constructor(automationId, opts = {}) {
+    checkKeys('RunAutomation', opts, ['conf', 'wait', 'allowedStates', 'failedStates', 'onParentEnd', 'timeout']);
+    const wait = bool('wait', opts.wait);
+    if (!wait && ['allowedStates', 'failedStates', 'onParentEnd', 'timeout'].some((k) => isSet(opts[k]))) {
+      throw new TypeError('allowedStates, failedStates, onParentEnd and timeout are for a run_automation task that waits');
+    }
+    const allowed = runEnds('allowed_states', opts.allowedStates);
+    const failed = runEnds('failed_states', opts.failedStates);
+    const both = (allowed || []).filter((s) => (failed || []).includes(s));
+    if (both.length > 0) throw new TypeError(`allowed_states and failed_states both name ${both.join(', ')}`);
+    this._wire = compact({
+      automation_id: text('automation_id', automationId, { required: true }),
+      conf: object('conf', opts.conf),
+      wait: wait ? true : undefined,
+      allowed_states: allowed,
+      failed_states: failed,
+      on_parent_end: isSet(opts.onParentEnd) ? oneOf('on_parent_end', opts.onParentEnd, ON_PARENT_ENDS) : undefined,
+      timeout: duration('timeout', opts.timeout),
+    });
+  }
+
+  toJSON() {
+    return this._wire;
+  }
+}
+
+/** A run_automation task: run is a RunAutomation; fields as httpNode's. */
+function runAutomationNode(id, strategy, run, fields = {}) {
+  return new DAGNode(id, 'run_automation', strategy, instance('runAutomationNode run', run, RunAutomation, { required: true }), fields);
+}
+
+/** When a run not finished yet is late: reference ('queued_at',
+ *  'logical_time', 'started_at') plus interval ("30m"); its miss notifies at
+ *  notify ('flash' or 'pushover') and starts automationId; one at least. */
+function deadline(reference, interval, { notify, automationId, ...rest } = {}) {
+  checkKeys('deadline', rest, []);
+  if (isSet(notify)) oneOf('deadline notify', notify, ['none', 'flash', 'pushover']);
+  if (!['flash', 'pushover'].includes(notify) && !isSet(automationId)) {
+    throw new TypeError('a deadline does nothing when missed: give it notify (flash or pushover) or automationId');
+  }
+  return compact({
+    reference: oneOf('deadline reference', reference, DEADLINE_REFERENCES),
+    interval: duration('deadline interval', text('deadline interval', interval, { required: true })),
+    notify,
+    automation_id: text('automation_id', automationId),
+  });
+}
+
+/** Starts automationId when a run, or one of tasks' tries, ends one way
+ *  (TriggerConfig's onFailure, onSuccess, onRetry). */
+function callback(automationId, { tasks, ...rest } = {}) {
+  checkKeys('callback', rest, []);
+  const named = strings('callback tasks', tasks);
+  if (named && new Set(named).size !== named.length) throw new TypeError('a callback names a task twice');
+  return compact({ automation_id: text('automation_id', automationId, { required: true }), tasks: named });
+}
+
+function isCallback(what, value) {
+  if (!isSet(value)) return undefined;
+  if (typeof value !== 'object' || typeof value.automation_id !== 'string') throw new TypeError(`${what} must be a callback(...)`);
+  return value;
+}
+
 /** A task group with what its first tasks wait for, or a tooltip. */
 function group(groupId, { tooltip, dependencies, ...rest } = {}) {
   checkKeys('group', rest, []);
@@ -427,7 +511,16 @@ class EventTrigger {
 /** When an automation runs and how its runs are bounded. */
 class TriggerConfig {
   constructor(opts = {}) {
-    checkKeys('TriggerConfig', opts, ['periodic', 'event', 'retries', 'retryDelay', 'maxActiveRuns', 'sla', 'maxActiveTasks', 'dagrunTimeout']);
+    checkKeys('TriggerConfig', opts, ['periodic', 'event', 'retries', 'retryDelay', 'maxActiveRuns', 'sla', 'maxActiveTasks', 'dagrunTimeout',
+      'deadlines', 'onFailure', 'onSuccess', 'onRetry']);
+    if (isSet(opts.deadlines)) {
+      if (!Array.isArray(opts.deadlines) || opts.deadlines.some((d) => !d || typeof d.reference !== 'string')) {
+        throw new TypeError('deadlines must be deadline(...)s');
+      }
+      if (opts.deadlines.length > 10) throw new RangeError(`an automation has at most 10 deadlines, got ${opts.deadlines.length}`);
+      const names = opts.deadlines.map((d) => `${d.reference}+${d.interval}`);
+      if (new Set(names).size !== names.length) throw new TypeError('a deadline is given twice');
+    }
     this._wire = compact({
       periodic: instance('periodic', opts.periodic, PeriodicTrigger),
       event: instance('event', opts.event, EventTrigger),
@@ -437,6 +530,10 @@ class TriggerConfig {
       sla: duration('sla', opts.sla),
       max_active_tasks: integer('max_active_tasks', opts.maxActiveTasks, 0, 1000),
       dagrun_timeout: duration('dagrun_timeout', opts.dagrunTimeout),
+      deadlines: opts.deadlines && opts.deadlines.length > 0 ? opts.deadlines : undefined,
+      on_failure: isCallback('onFailure', opts.onFailure),
+      on_success: isCallback('onSuccess', opts.onSuccess),
+      on_retry: isCallback('onRetry', opts.onRetry),
     });
   }
 
@@ -543,4 +640,5 @@ module.exports = {
   AppCall, appCall, HTTPSettings, Sensor, eventSensor, timeSensor, fileSensor, pubsubSensor,
   DAGNode, httpNode, sensorNode, PeriodicTrigger, EventTrigger, TriggerConfig, Param, DAGConfig, CreateAutomationRequest,
   Branch, branchNode, when, group, TRIGGER_RULES, COMPLETION_SKIPPED,
+  RunAutomation, runAutomationNode, deadline, callback,
 };
