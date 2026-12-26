@@ -1992,6 +1992,28 @@ class AutomationClient {
   }
 
   /**
+   * Answer task's approval in the run, through any node: { chosen: the
+   * options (one unless it is multiple), params: its form's values }.
+   * Resolves { run_id, task_id, try, output: { chosen, params,
+   * responded_by, responded_at, timedout, follow } }. Only a user it is
+   * assigned to, or the run's owner, may answer (core's 403); an answer it
+   * refuses is its 400; one already answered (the first answer wins) or no
+   * longer waiting its 409.
+   */
+  async respond(runId, task, { chosen, params } = {}) {
+    if (!Array.isArray(chosen) || chosen.length === 0) throw new TypeError('respond needs chosen: the options you choose');
+    const body = { chosen };
+    if (params !== undefined) body.params = params;
+    return this._client._do('POST', `/apps/automation/api/runs/${esc(runId)}/tasks/${esc(task)}/respond`, body);
+  }
+
+  /** The approvals waiting for your answer, across automations, oldest first. */
+  async listPendingApprovals() {
+    const out = await this._client._do('GET', '/apps/automation/api/approvals');
+    return (out && out.approvals) || [];
+  }
+
+  /**
    * Signal async job completion. Called from inside the background job.
    * result is any JSON value (object, array, string, number).
    * idempotencyKey, the Idempotency-Key of the call this completes, restricts
