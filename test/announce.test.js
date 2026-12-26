@@ -20,12 +20,16 @@ function seconds(duration) {
  * POST /apps/ext is answered 503 by the door.
  */
 class FakeCore {
-  constructor(postStatus = []) {
+  constructor(postStatus = [], { staysReady = false } = {}) {
     this.ready = false;
     this.held = [];
     this.asks = [];
     this.posts = 0;
+    this.postAt = [];
     this.postStatus = postStatus;
+    // A 503 of postStatus is a ready node's (its store could not take the
+    // registration now), not a restart's.
+    this.staysReady = staysReady;
     this.events = [];
     this.waiters = [];
     this.server = http.createServer((req, res) => this._serve(req, res));
@@ -89,9 +93,10 @@ class FakeCore {
     }
     if (route === 'POST /apps/ext') {
       this.posts++;
+      this.postAt.push(Date.now());
       let status = this.posts <= this.postStatus.length ? this.postStatus[this.posts - 1] : 201;
       if (!this.ready) status = 503;
-      if (status === 503) this.ready = false;
+      if (status === 503 && !this.staysReady) this.ready = false;
       this._event('post');
       req.resume();
       if (status === 201) return this._send(res, 201, { name: 'app' });
@@ -151,6 +156,23 @@ test('a registration core answers 503 waits again, then registers once', async (
   await ended(announcement);
   assert.strictEqual(announcement.name, 'app');
   assert.deepStrictEqual([core.posts, core.asks.length], [2, 2]);
+});
+
+// A ready node that answers the registration 503 (its store could not take
+// it now) is asked again after its Retry-After: its readiness answers ready
+// at once, so the app used to register again at once, refused as fast as the
+// node answered.
+test('a ready node that answered the registration 503 is asked again after its Retry-After', async (t) => {
+  const core = new FakeCore([503, 503], { staysReady: true });
+  core.ready = true;
+  const announcement = await started(t, core);
+  await ended(announcement);
+  assert.strictEqual(announcement.name, 'app');
+  assert.strictEqual(core.postAt.length, 3, 'want two registrations refused, then one taken');
+  for (let i = 1; i < core.postAt.length; i++) {
+    const gap = core.postAt[i] - core.postAt[i - 1];
+    assert.ok(gap >= 1000, `registered again ${gap} ms after a 503 saying Retry-After: 1`);
+  }
 });
 
 test('an app core cannot reach yet (502) is asked again, then registers once', async (t) => {
