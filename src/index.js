@@ -33,6 +33,9 @@ const READY_POLL_TIMEOUT_S = 25;
 const RUN_WAIT_HOLD_S = 25;
 const REDIAL_FIRST_MS = 100;
 const REDIAL_MAX_MS = 5000;
+// How long to wait before asking a ready node again that answered 503
+// without saying how long.
+const DEFAULT_RETRY_AFTER_MS = 1000;
 
 // Core's JSON carries SQLite's 64-bit integers and its floats exactly; a
 // Number holds neither every int64 nor, through JSON.stringify, -0. An
@@ -93,13 +96,28 @@ function withSQLValues(row) {
 }
 
 class APIError extends Error {
-  constructor(method, path, statusCode, body) {
+  constructor(method, path, statusCode, body, retryAfterMs = 0) {
     super(`${method} ${path}: ${statusCode} ${body}`);
     this.method = method;
     this.path = path;
     this.statusCode = statusCode;
     this.body = body;
+    // How long core said to wait before asking again (its Retry-After), in
+    // ms; 0 when it said nothing.
+    this.retryAfterMs = retryAfterMs;
   }
+}
+
+/** A Retry-After header (RFC 9110 10.2.3), delay-seconds or an HTTP date,
+ *  as the ms until it from now: 0 for none, a date past, or a value that is
+ *  neither. */
+function retryAfterMs(header, now = Date.now()) {
+  const value = (header ?? '').trim();
+  if (!value) return 0;
+  if (/^-?\d+$/.test(value)) return Math.max(Number(value), 0) * 1000;
+  if (/^\d/.test(value)) return 0;
+  const at = Date.parse(value);
+  return Number.isNaN(at) ? 0 : Math.max(at - now, 0);
 }
 
 /**
@@ -582,8 +600,14 @@ class LocalitasClient {
    * aborts, and with any other failure, a fault no waiting mends.
    */
   async waitReady(phase = PHASE_READY, { signal } = {}) {
+    await this._waitReady(phase, signal);
+  }
+
+  /** waitReady, resolving to whether the node was not at phase when first
+   *  asked. */
+  async _waitReady(phase, signal) {
     let redial = REDIAL_FIRST_MS;
-    for (;;) {
+    for (let again = false; ; again = true) {
       signal?.throwIfAborted();
       let answer;
       try {
@@ -597,11 +621,25 @@ class LocalitasClient {
         continue;
       }
       redial = REDIAL_FIRST_MS;
-      if (answer.ready) return;
+      if (answer.ready) return again;
       // A draining node answers at once until its HTTP stops; core says when
       // to ask again.
       if (answer.phase === 'draining' || answer.phase === 'stopped') await sleep(answer.retryAfterMs, signal);
     }
+  }
+
+  /**
+   * After a call failed with err because core could not take it
+   * (notReady), wait until it may be asked again: until the node is ready
+   * (waitReady), and, when it was ready already, for the Retry-After of its
+   * 503 (its store could not take the call now: no leader, a shard moving).
+   * Asking such a node again at once is refused again, as fast as it can
+   * answer. Rejects with signal's reason once signal aborts.
+   */
+  async _waitToAskAgain(err, signal) {
+    const waited = await this._waitReady(PHASE_READY, signal);
+    if (waited || !(err instanceof APIError) || err.statusCode !== 503) return;
+    await sleep(err.retryAfterMs > 0 ? err.retryAfterMs : DEFAULT_RETRY_AFTER_MS, signal);
   }
 
   /** Ask core's readiness endpoint once, held up to READY_POLL_TIMEOUT_S. */
@@ -1106,7 +1144,7 @@ class LocalitasClient {
     const { resp, text } = await send(method, url, opts);
 
     if (!resp.ok) {
-      throw new APIError(method, path, resp.status, text);
+      throw new APIError(method, path, resp.status, text, retryAfterMs(resp.headers.get('retry-after')));
     }
 
     return text ? parseJSON(text) : null;
@@ -1196,14 +1234,18 @@ class Announcement {
   async _run() {
     const { signal } = this._stop;
     let redial = REDIAL_FIRST_MS;
+    // The last registration's 503: a ready node's is asked again after its
+    // Retry-After.
+    let refused = null;
     for (;;) {
       try {
-        await this._client.waitReady(PHASE_READY, { signal });
+        await this._client._waitToAskAgain(refused, signal);
       } catch (e) {
         if (!signal.aborted) console.error(`waiting for core to be ready failed; the app at ${this._url} is not announced: ${e.message}`);
         return;
       }
       if (signal.aborted) return;
+      refused = null;
       try {
         const app = await this._client._do('POST', '/apps/ext', { url: this._url });
         this._name = (app && app.name) || '';
@@ -1229,6 +1271,7 @@ class Announcement {
           return;
         }
         console.log(`core is not ready to take the app at ${this._url}; waiting for it: ${e.message}`);
+        refused = e;
       }
     }
   }
@@ -1899,6 +1942,56 @@ class AutomationClient {
   }
 
   /**
+   * Backfill a range of a periodic automation's schedule: every slot from
+   * `from` to `to` (RFC 3339, both included, `to` not in the future) that has
+   * no run gets one, as the scheduler would have made it. `reprocess`
+   * 'failed' runs again the failed runs of the range, 'completed' every one
+   * that ended ('none' by default). `maxActiveRuns` bounds how many of its
+   * runs run at once, beside the automation's own (undefined: core's
+   * default, 10; 0: no bound of its own); `reverse` runs the newest slot
+   * first; `conf` is some of the automation's params, checked against them,
+   * every run of the backfill takes. Resolves to the backfill with its
+   * progress; a range that is not one rejects with core's 400, a second
+   * backfill while one is open with its 409.
+   */
+  async createBackfill(automationId, from, to, { reprocess = '', maxActiveRuns, reverse = false, conf } = {}) {
+    const body = { from, to, reverse };
+    if (reprocess) body.reprocess = reprocess;
+    if (maxActiveRuns !== undefined) body.max_active_runs = maxActiveRuns;
+    if (conf !== undefined) body.conf = conf;
+    return this._client._do('POST', `/apps/automation/api/automations/${esc(automationId)}/backfills`, body);
+  }
+
+  /** The automation's newest backfills, each with its state and progress. */
+  async listBackfills(automationId) {
+    return (await this._client._do('GET', `/apps/automation/api/automations/${esc(automationId)}/backfills`)) || [];
+  }
+
+  /** A backfill with its state and progress. */
+  async getBackfill(backfillId) {
+    return this._client._do('GET', `/apps/automation/api/backfills/${esc(backfillId)}`);
+  }
+
+  /**
+   * Cancel a backfill: no run of it starts after; each not started ends,
+   * marked failed; each started finishes. One completed rejects with core's
+   * 409.
+   */
+  async cancelBackfill(backfillId) {
+    return this._client._do('POST', `/apps/automation/api/backfills/${esc(backfillId)}/cancel`);
+  }
+
+  /** Pause a backfill: no run of it starts until it is unpaused. */
+  async pauseBackfill(backfillId) {
+    return this._client._do('POST', `/apps/automation/api/backfills/${esc(backfillId)}/pause`);
+  }
+
+  /** Let a paused backfill's runs start again. */
+  async unpauseBackfill(backfillId) {
+    return this._client._do('POST', `/apps/automation/api/backfills/${esc(backfillId)}/unpause`);
+  }
+
+  /**
    * Signal async job completion. Called from inside the background job.
    * result is any JSON value (object, array, string, number).
    * idempotencyKey, the Idempotency-Key of the call this completes, restricts
@@ -1965,9 +2058,10 @@ class AutomationClient {
    * again. It depends on nothing being published: a node that records the
    * run's end and dies before telling anyone still leaves the end committed.
    * A core that cannot answer yet (503, or its process not there) is waited
-   * for (waitReady) and asked again. A run that does not exist, or is not
-   * the caller's, rejects with core's APIError; the wait rejects with a
-   * timeout error after timeout ms.
+   * for (waitReady) and asked again; a ready node's 503 (its store cannot
+   * take the call now) after its Retry-After, within the timeout. A run that
+   * does not exist, or is not the caller's, rejects with core's APIError;
+   * the wait rejects with a timeout error after timeout ms.
    */
   async waitForRun(runId, { timeout = 3600000 } = {}) {
     const signal = AbortSignal.timeout(timeout);
@@ -1983,7 +2077,7 @@ class AutomationClient {
         if (signal.aborted) throw new Error(`Timeout waiting for run ${runId}`);
         if (!notReady(e)) throw e;
         try {
-          await this._client.waitReady(PHASE_READY, { signal });
+          await this._client._waitToAskAgain(e, signal);
         } catch (err) {
           if (signal.aborted) throw new Error(`Timeout waiting for run ${runId}`);
           throw err;
