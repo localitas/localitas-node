@@ -1,0 +1,77 @@
+/**
+ * AutomationClient's webhook calls against a real local HTTP server standing
+ * in for core's webhook routes, and signWebhook against the signature core
+ * checks.
+ */
+
+const http = require('http');
+const nodeCrypto = require('node:crypto');
+const { test } = require('node:test');
+const assert = require('node:assert');
+const { LocalitasClient, APIError, WEBHOOK_SIGNATURE_HEADER, signWebhook } = require('../src/index');
+
+const ON = { automation_id: 'auto_1', enabled: true, url: 'https://h/apps/automation/hooks/auto_1', signature_header: 'Localitas-Signature' };
+
+async function core(routes) {
+  const calls = [];
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      const route = `${req.method} ${new URL(req.url, 'http://core').pathname}`;
+      calls.push({ route, auth: req.headers.authorization });
+      const [status, body] = routes[route] || [404, { error: 'not found' }];
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(body === null ? '' : JSON.stringify(body));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  return { url: `http://127.0.0.1:${server.address().port}`, calls, close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) };
+}
+
+test('the webhook calls reach core and read its answers', async () => {
+  const c = await core({
+    'POST /apps/automation/api/automations/auto_1/webhook': [201, { ...ON, secret: 'lcwh_one' }],
+    'POST /apps/automation/api/automations/auto_1/webhook/rotate': [409, { error: 'the webhook is off: enable it first' }],
+    'GET /apps/automation/api/automations/auto_1/webhook': [200, ON],
+    'DELETE /apps/automation/api/automations/auto_1/webhook': [204, null],
+  });
+  try {
+    const a = new LocalitasClient(c.url).withToken('t').automation();
+    const made = await a.enableWebhook('auto_1');
+    assert.strictEqual(made.secret, 'lcwh_one');
+    assert.strictEqual(made.url, 'https://h/apps/automation/hooks/auto_1');
+    await assert.rejects(a.rotateWebhook('auto_1'), (e) => e instanceof APIError && e.statusCode === 409);
+    const info = await a.webhook('auto_1');
+    assert.strictEqual(info.enabled, true);
+    assert.strictEqual(info.secret, undefined);
+    assert.strictEqual(await a.disableWebhook('auto_1'), undefined);
+    assert.deepStrictEqual(c.calls.map((x) => x.route), [
+      'POST /apps/automation/api/automations/auto_1/webhook',
+      'POST /apps/automation/api/automations/auto_1/webhook/rotate',
+      'GET /apps/automation/api/automations/auto_1/webhook',
+      'DELETE /apps/automation/api/automations/auto_1/webhook',
+    ]);
+    assert.strictEqual(c.calls[0].auth, 'Bearer t');
+  } finally {
+    await c.close();
+  }
+});
+
+test("signWebhook is the help's openssl recipe", () => {
+  assert.strictEqual(signWebhook('lcwh_test', '{"city":"Lyon","days":3}', 1798765432),
+    't=1798765432,v1=953614cab58cf32236ea28c508535d75100e55eff30186a2cbe3854faf7c4c0c');
+  assert.strictEqual(signWebhook('lcwh_test', Buffer.from('{"city":"Lyon","days":3}'), 1798765432),
+    't=1798765432,v1=953614cab58cf32236ea28c508535d75100e55eff30186a2cbe3854faf7c4c0c');
+  assert.strictEqual(WEBHOOK_SIGNATURE_HEADER, 'Localitas-Signature');
+});
+
+test('signWebhook signs now, the body and the secret', () => {
+  const before = Math.floor(Date.now() / 1000);
+  const got = signWebhook('lcwh_s', '{}');
+  const t = Number(got.split(',')[0].slice(2));
+  assert.ok(t >= before && t <= Math.floor(Date.now() / 1000));
+  const want = nodeCrypto.createHmac('sha256', 'lcwh_s').update(`${t}.{}`).digest('hex');
+  assert.strictEqual(got, `t=${t},v1=${want}`);
+  assert.notStrictEqual(signWebhook('lcwh_s', '{}', t), signWebhook('lcwh_s', '[]', t));
+  assert.notStrictEqual(signWebhook('lcwh_s', '{}', t), signWebhook('lcwh_x', '{}', t));
+});

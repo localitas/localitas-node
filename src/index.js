@@ -1801,6 +1801,23 @@ const WebSocket = require('ws');
 
 const IDEMPOTENCY_KEY_HEADER = 'Idempotency-Key';
 
+/** The header carrying an automation webhook request's signature. */
+const WEBHOOK_SIGNATURE_HEADER = 'Localitas-Signature';
+
+/**
+ * The Localitas-Signature header value of `body` (the exact bytes or string
+ * sent) at `at` (unix seconds, now by default) with the webhook's `secret`:
+ * `t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>">`. The request needs
+ * no token.
+ */
+function signWebhook(secret, body, at = Math.floor(Date.now() / 1000)) {
+  const t = String(Math.floor(at));
+  const mac = require('node:crypto').createHmac('sha256', secret);
+  mac.update(`${t}.`);
+  mac.update(body);
+  return `t=${t},v1=${mac.digest('hex')}`;
+}
+
 function headerValue(headers, name) {
   if (typeof headers.get === 'function') return headers.get(name) || '';
   const want = name.toLowerCase();
@@ -2089,6 +2106,34 @@ class AutomationClient {
   async listShared() {
     const r = await this._client._do('GET', '/apps/automation/api/automations?source=shared');
     return (r && r.automations) || [];
+  }
+
+  /**
+   * Turn the automation's webhook on (yours, with write scope). Resolves to
+   * its `url` and `secret`, shown this once; one already on rejects with
+   * core's 409: rotate it.
+   */
+  async enableWebhook(automationId) {
+    return this._client._do('POST', `/apps/automation/api/automations/${esc(automationId)}/webhook`);
+  }
+
+  /**
+   * Give the webhook a new `secret`, shown this once; requests signed with
+   * the old one are refused from now on. One that is off rejects with
+   * core's 409.
+   */
+  async rotateWebhook(automationId) {
+    return this._client._do('POST', `/apps/automation/api/automations/${esc(automationId)}/webhook/rotate`);
+  }
+
+  /** Turn the webhook off: its secret is deleted and every request refused. */
+  async disableWebhook(automationId) {
+    await this._client._do('DELETE', `/apps/automation/api/automations/${esc(automationId)}/webhook`);
+  }
+
+  /** The webhook: `enabled` and its `url`; never the secret. */
+  async webhook(automationId) {
+    return this._client._do('GET', `/apps/automation/api/automations/${esc(automationId)}/webhook`);
   }
 
   /**
@@ -2497,6 +2542,7 @@ module.exports = {
   AppRef, ConfigError, InvalidCacheKeyError, NotTextError, cacheSocketUrl, coreUrlFromEnv,
   AUTOMATION_RUN_ID_HEADER, IDEMPOTENCY_KEY_HEADER, PHASE_RAFT_READY, PHASE_SERVING, PHASE_READY,
   SHARE_READ, SHARE_WRITE, SHARE_ADMIN,
+  WEBHOOK_SIGNATURE_HEADER, signWebhook,
   ...automation,
   Migrator: migrator.Migrator,
   crypto,
