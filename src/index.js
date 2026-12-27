@@ -15,6 +15,13 @@ const { checkAppName, checkAppPath } = require('./address');
 // ID a handler publishes its async result back to (see AutomationClient.runAsync).
 const AUTOMATION_RUN_ID_HEADER = 'Localitas-Automation-Run-ID';
 
+// The levels an automation is shared at (Airflow's can_read and can_edit
+// per DAG; Google Drive's viewer, editor, owner).
+const SHARE_READ = 'read';
+const SHARE_WRITE = 'write';
+const SHARE_ADMIN = 'admin';
+const SHARE_LEVELS = [SHARE_READ, SHARE_WRITE, SHARE_ADMIN];
+
 // How close to its expiry a client refreshes the identity token it acts with.
 const REFRESH_BEFORE_SECONDS = 60;
 
@@ -2051,6 +2058,40 @@ class AutomationClient {
   }
 
   /**
+   * Share the automation with userId at level: 'read' sees it, its
+   * versions and its runs; 'write' also runs, edits, clears and backfills
+   * it; 'admin' also shares and deletes it (its owner is admin). A run of a
+   * shared automation acts as its owner, whoever starts it. Replaces a level
+   * the person had; resolves { automation_id, owner_id, shares }. Takes
+   * admin on the automation; the cluster's own automations, the owner and
+   * unknown people reject with core's 400.
+   */
+  async share(automationId, userId, level = SHARE_READ) {
+    if (!SHARE_LEVELS.includes(level)) throw new Error(`a share's level is read, write or admin, not ${JSON.stringify(level)}`);
+    if (!userId) throw new Error('a share names the person it is for');
+    return this._client._do('POST', `/apps/automation/api/automations/${esc(automationId)}/shares`, { user_id: userId, level });
+  }
+
+  /** Stop sharing the automation with userId; none is no error. */
+  async unshare(automationId, userId) {
+    await this._client._do('DELETE', `/apps/automation/api/automations/${esc(automationId)}/shares/${esc(userId)}`);
+  }
+
+  /**
+   * The automation's owner_id and its shares: each user_id, level, email,
+   * name, created_by, created_at. Takes admin on the automation.
+   */
+  async shares(automationId) {
+    return this._client._do('GET', `/apps/automation/api/automations/${esc(automationId)}/shares`);
+  }
+
+  /** The automations other people shared with you, each with your level on it (access). */
+  async listShared() {
+    const r = await this._client._do('GET', '/apps/automation/api/automations?source=shared');
+    return (r && r.automations) || [];
+  }
+
+  /**
    * Answer task's approval in the run, through any node: { chosen: the
    * options (one unless it is multiple), params: its form's values }.
    * Resolves { run_id, task_id, try, output: { chosen, params,
@@ -2455,6 +2496,7 @@ module.exports = {
   QueueRef, StackRef, PubSubRef, PubSubWS, AutomationClient, APIError, TransportError, isRefused, Announcement, defaultToken,
   AppRef, ConfigError, InvalidCacheKeyError, NotTextError, cacheSocketUrl, coreUrlFromEnv,
   AUTOMATION_RUN_ID_HEADER, IDEMPOTENCY_KEY_HEADER, PHASE_RAFT_READY, PHASE_SERVING, PHASE_READY,
+  SHARE_READ, SHARE_WRITE, SHARE_ADMIN,
   ...automation,
   Migrator: migrator.Migrator,
   crypto,
