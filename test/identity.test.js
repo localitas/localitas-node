@@ -159,6 +159,65 @@ describe('identity tokens addressed to this app', () => {
   });
 });
 
+// An app holding no public key of core's (no LOCALITAS_IDENTITY_PUBLIC_KEY,
+// none loaded from core) cannot verify any token: that is the app's
+// misconfiguration, a 503 naming what it lacks, not the caller's bad token
+// (an empty identity, answered 401). The app logs it once until a token
+// verifies again, and neither says nor logs a secret.
+describe('an app holding no identity key', () => {
+  const now = Math.floor(Date.now() / 1000);
+  const good = 'Bearer ' + signEd25519(7, fresh(now));
+  let logged;
+  let saved;
+
+  beforeEach(() => {
+    logged = [];
+    saved = console.error;
+    console.error = (...args) => logged.push(args.join(' '));
+  });
+  afterEach(() => {
+    console.error = saved;
+    scope.setIdentityPublicKeys(GOLDEN_PUBLIC_KEY);
+  });
+
+  it('answers 503 naming what it lacks, logged once', async () => {
+    await withEnv({ LOCALITAS_API_TOKEN: TEST_API_TOKEN }, () => {
+      scope.setIdentityPublicKeys(GOLDEN_PUBLIC_KEY);
+      assert.strictEqual(scope.identityFromAuthHeader(good).user_id, 'u1');
+      scope.setIdentityPublicKeys();
+      for (let i = 0; i < 3; i++) {
+        for (const call of [() => scope.identityFromAuthHeader(good), () => scope.requireScope(good, scope.SCOPE_READ)]) {
+          assert.throws(call, (err) => {
+            assert.ok(err instanceof scope.NoIdentityKeyError, String(err));
+            assert.strictEqual(err.status, 503);
+            assert.match(err.message, /LOCALITAS_IDENTITY_PUBLIC_KEY/);
+            assert.ok(!err.message.includes(TEST_API_TOKEN));
+            return true;
+          });
+        }
+      }
+      assert.strictEqual(logged.length, 1, logged.join('\n'));
+      assert.match(logged[0], /LOCALITAS_IDENTITY_PUBLIC_KEY/);
+      assert.ok(!logged[0].includes(TEST_API_TOKEN));
+
+      scope.setIdentityPublicKeys(GOLDEN_PUBLIC_KEY);
+      assert.strictEqual(scope.identityFromAuthHeader(good).user_id, 'u1');
+      const forged = 'Bearer ' + signEd25519(9, fresh(now));
+      assert.deepStrictEqual(scope.identityFromAuthHeader(forged), {});
+      assert.throws(() => scope.requireScope(forged, scope.SCOPE_READ), (err) => err.status === 401);
+      scope.setIdentityPublicKeys();
+      assert.throws(() => scope.identityFromAuthHeader(good), scope.NoIdentityKeyError);
+      assert.strictEqual(logged.length, 2, 'the key lost again after a verified token is logged again');
+    });
+  });
+
+  it('no token and a legacy token stay an empty identity', () => {
+    scope.setIdentityPublicKeys();
+    assert.deepStrictEqual(scope.identityFromAuthHeader(''), {});
+    assert.deepStrictEqual(scope.identityFromAuthHeader('Bearer ' + LEGACY_GOLDEN_TOKEN), {});
+  });
+});
+
 describe('identity tokens with core', () => {
   let server;
   let url;
