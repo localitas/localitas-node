@@ -37,7 +37,26 @@ const routes = {
   'POST /apps/automation/api/backfills/backfill_1/pause': [200, { ...ONE, state: 'paused', is_paused: true }],
   'POST /apps/automation/api/backfills/backfill_1/unpause': [200, ONE],
   'POST /apps/automation/api/backfills/backfill_1/cancel': [409, { error: 'the backfill has completed or was cancelled' }],
+  'POST /apps/automation/api/automations/auto_1/backfills/dry_run': [200, {
+    automation_id: 'auto_1', reprocess: 'failed', reverse: true, total: 2, skipped: 1,
+    slots: [{ logical_time: '2026-12-01T09:00:00Z', action: 'create' }, { logical_time: '2026-12-01T03:00:00Z', action: 'reprocess', run_id: 'run_3' }],
+  }],
+  'POST /apps/automation/api/automations/auto_2/backfills/dry_run': [400, { error: 'bad backfill: from is after to' }],
 };
+
+test('dryRunBackfill sends the backfill\'s request to its route, and a refusal is core\'s', async () => {
+  const c = await core(routes);
+  try {
+    const a = new LocalitasClient(c.url, 't').automation();
+    const plan = await a.dryRunBackfill('auto_1', '2026-12-01T00:00:00Z', '2026-12-01T09:00:00Z', { reprocess: 'failed', reverse: true, conf: { region: 'eu' } });
+    assert.deepStrictEqual([plan.total, plan.skipped, plan.slots.map((s) => s.action)], [2, 1, ['create', 'reprocess']]);
+    assert.strictEqual(c.calls[0].route, 'POST /apps/automation/api/automations/auto_1/backfills/dry_run');
+    assert.deepStrictEqual(c.calls[0].body, { from: '2026-12-01T00:00:00Z', to: '2026-12-01T09:00:00Z', reprocess: 'failed', reverse: true, conf: { region: 'eu' } });
+    await assert.rejects(a.dryRunBackfill('auto_2', '2026-12-01T09:00:00Z', '2026-12-01T00:00:00Z'), (e) => e instanceof APIError && e.statusCode === 400);
+  } finally {
+    await c.close();
+  }
+});
 
 test('createBackfill sends the range and its settings, and leaves the defaults to core', async () => {
   const c = await core(routes);

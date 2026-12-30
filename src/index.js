@@ -1328,6 +1328,11 @@ function esc(s) {
   return encodeURIComponent(String(s));
 }
 
+/** Where the caller's variables are, or the cluster's. */
+function variablesPath(cluster) {
+  return cluster ? '/apps/automation/api/cluster-variables' : '/apps/automation/api/variables';
+}
+
 /** A mapped task instance's index: an integer from 0. */
 function checkMapIndex(i) {
   if (!Number.isInteger(i) || i < 0) throw new RangeError(`mapIndex must be an instance's index from 0, got ${JSON.stringify(i)}`);
@@ -1965,6 +1970,39 @@ class AutomationClient {
     return this._client._do('POST', `/apps/automation/api/runs/${esc(runId)}/clear`, body);
   }
 
+  /**
+   * The caller's variables and the cluster's: { variables, cluster }. A task's
+   * settings read one as {{var.<name>}}: its automation's owner's, else the
+   * cluster's of that name, when each try starts; one neither has fails it.
+   */
+  async listVariables() {
+    return this._client._do('GET', '/apps/automation/api/variables');
+  }
+
+  /** A variable of the caller's or the cluster's; another person's is 404. */
+  async getVariable(variableId) {
+    return this._client._do('GET', `/apps/automation/api/variables/${esc(variableId)}`);
+  }
+
+  /**
+   * Make a variable of the caller's, or with cluster the cluster's (admins).
+   * A name they have is core's 409; a name that names a secret (password,
+   * token, secret, api_key, ...) its 400: secrets go in the vault.
+   */
+  async setVariable(name, value, { description = '', cluster = false } = {}) {
+    return this._client._do('POST', variablesPath(cluster), { name, value, description });
+  }
+
+  /** Rename a variable or change its value or description. */
+  async updateVariable(variableId, name, value, { description = '', cluster = false } = {}) {
+    return this._client._do('PUT', `${variablesPath(cluster)}/${esc(variableId)}`, { name, value, description });
+  }
+
+  /** Delete a variable of the caller's, or with cluster the cluster's. */
+  async deleteVariable(variableId, { cluster = false } = {}) {
+    await this._client._do('DELETE', `${variablesPath(cluster)}/${esc(variableId)}`);
+  }
+
   /** The caller's assets: data automations run on (Airflow's assets). */
   async listAssets() {
     const out = await this._client._do('GET', '/apps/automation/api/assets');
@@ -2072,6 +2110,20 @@ class AutomationClient {
     if (maxActiveRuns !== undefined) body.max_active_runs = maxActiveRuns;
     if (conf !== undefined) body.conf = conf;
     return this._client._do('POST', `/apps/automation/api/automations/${esc(automationId)}/backfills`, body);
+  }
+
+  /**
+   * What createBackfill with these arguments would do, making nothing
+   * (Airflow's backfill dry run): { slots: [{ logical_time, node, action:
+   * 'create' | 'reprocess', run_id }], total, skipped, ... }, in the order its
+   * runs would be made. Refuses what a backfill refuses, but one already open.
+   */
+  async dryRunBackfill(automationId, from, to, { reprocess = '', maxActiveRuns, reverse = false, conf } = {}) {
+    const body = { from, to, reverse };
+    if (reprocess) body.reprocess = reprocess;
+    if (maxActiveRuns !== undefined) body.max_active_runs = maxActiveRuns;
+    if (conf !== undefined) body.conf = conf;
+    return this._client._do('POST', `/apps/automation/api/automations/${esc(automationId)}/backfills/dry_run`, body);
   }
 
   /** The automation's newest backfills, each with its state and progress. */
