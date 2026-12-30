@@ -56,4 +56,15 @@ describe('an admin controls a person\'s automation through the Node SDK', () => 
     assert.strictEqual((await bob.myAudit({ resourceId: auto.id })).entries.length, entries.length);
     await assert.rejects(bob.auditLog(), (err) => err instanceof APIError && err.statusCode === 403);
   });
+
+  // Disabling a person end to end is the Go SDK's suite, which runs alone:
+  // node --test runs the files at once, beside others using bob's token.
+  it('refuses a disable by a non-admin, of oneself and of no one', async () => {
+    await assert.rejects(bob.disableUser(ALICE_ID), (err) => err instanceof APIError && err.statusCode === 403);
+    for (const who of [ALICE_ID, '01KCN00000000000000000NONE']) {
+      await assert.rejects(alice.disableUser(who), (err) => err instanceof APIError && err.statusCode === 409);
+    }
+    await assert.rejects(alice.enableUser(BOB_ID), (err) => err instanceof APIError && err.statusCode === 409);
+    assert.ok((await alice.listUsers()).some((u) => u.id === BOB_ID && !u.disabled_at));
+  });
 });

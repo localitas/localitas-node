@@ -750,6 +750,26 @@ class LocalitasClient {
   }
 
   /**
+   * Disable the person (admins only): they sign in through no door (their
+   * sessions end, their tokens are refused) and their automations do not
+   * run, until enableUser; recorded in the audit log. Rejects with core's
+   * 409 for yourself, the last enabled admin, no such person, or one
+   * disabled already. Resolves { id, email, name, disabled_at }.
+   */
+  async disableUser(userId) {
+    return this._do('POST', `/api/users/${esc(userId)}/disable`);
+  }
+
+  /**
+   * Enable a disabled person again (admins only): they sign in again and
+   * their automations that were on run again. Rejects with core's 409 for
+   * no such person or one not disabled.
+   */
+  async enableUser(userId) {
+    return this._do('POST', `/api/users/${esc(userId)}/enable`);
+  }
+
+  /**
    * The cluster's audit log, newest first: { entries, next }, each entry
    * { id, actor_id, action, app, resource_type, resource_id, owner_id,
    * detail, created_at }; next is the before of the page after. filter
