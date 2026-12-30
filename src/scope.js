@@ -15,6 +15,31 @@ const CLOCK_SKEW = 120;
 
 let publicKeys = null; // kid -> KeyObject; null until resolved
 
+const NO_IDENTITY_KEY_MESSAGE = "this app cannot verify who is calling: it holds no identity public key of core's; " +
+  'give it LOCALITAS_IDENTITY_PUBLIC_KEY, or await scope.loadIdentityPublicKey() at startup (CORE_URL and LOCALITAS_API_TOKEN)';
+
+/** The app holds no public key of core's to verify identity tokens with (no
+ *  LOCALITAS_IDENTITY_PUBLIC_KEY, none loaded from core): the app is not set
+ *  up, and the caller's token may be good. Answer it `status` (503), not
+ *  401. */
+class NoIdentityKeyError extends Error {
+  constructor() {
+    super(NO_IDENTITY_KEY_MESSAGE);
+    this.name = 'NoIdentityKeyError';
+    this.status = 503;
+  }
+}
+
+let noKeyLogged = false; // the log says so, since a token last verified
+
+function noIdentityKey() {
+  if (!noKeyLogged) {
+    noKeyLogged = true;
+    console.error('refusing every request: ' + NO_IDENTITY_KEY_MESSAGE);
+  }
+  return new NoIdentityKeyError();
+}
+
 /** Name an identity public key as core does: a prefix and the base64url of
  *  the first 9 bytes of its SHA-256. */
 function ed25519KeyId(publicKey) {
@@ -102,7 +127,8 @@ function hasScope(userScope, required) {
  *  minutes of clock skew). A token that looks issued in the future is taken:
  *  the app's clock may be behind core's. Legacy tokens — signed with
  *  anything but an Ed25519 key, or without an expiry — are always refused.
- *  `now` (unix seconds) is for tests. */
+ *  An app holding no key to verify with throws NoIdentityKeyError, logged
+ *  once until a token verifies again. `now` (unix seconds) is for tests. */
 function parseBearerToken(token, { now } = {}) {
   const dot = token.indexOf('.');
   if (dot <= 0 || dot === token.length - 1) throw new Error('identity token is not signed');
@@ -123,7 +149,8 @@ function parseBearerToken(token, { now } = {}) {
   const keys = resolveKeys();
   const pub = keys.get(kid);
   if (!pub) {
-    throw new Error(keys.size ? 'identity token signed with an unknown key' : 'no identity public key: set LOCALITAS_IDENTITY_PUBLIC_KEY or await loadIdentityPublicKey()');
+    if (!keys.size) throw noIdentityKey();
+    throw new Error('identity token signed with an unknown key');
   }
   if (!crypto.verify(null, Buffer.from(payload), pub, Buffer.from(sigText, 'base64url'))) {
     throw new Error('identity token signature does not verify');
@@ -136,6 +163,7 @@ function parseBearerToken(token, { now } = {}) {
   // be behind core's (a container's stops while its Mac sleeps), and the
   // token is core's all the same. Only its expiry ends it.
   if (current > exp + CLOCK_SKEW) throw new Error('identity token expired');
+  noKeyLogged = false;
   return claims;
 }
 
@@ -150,14 +178,17 @@ function tokenFromAuthHeader(authorization) {
  *  absent/invalid. Core addresses each identity it hands an app to that
  *  app's ID (LOCALITAS_APP_ID, set for an app core started): an app that
  *  knows its ID takes no token addressed to another, so no app can pass on
- *  one it was handed as core's word or as the person's. */
+ *  one it was handed as core's word or as the person's. An app holding no
+ *  key to verify with throws NoIdentityKeyError (`status` 503): the app's
+ *  misconfiguration, not the caller's bad token. */
 function identityFromAuthHeader(authorization) {
   const token = tokenFromAuthHeader(authorization);
   if (!token) return {};
   let claims;
   try {
     claims = parseBearerToken(token);
-  } catch (_) {
+  } catch (err) {
+    if (err instanceof NoIdentityKeyError) throw err;
     return {};
   }
   const appId = process.env.LOCALITAS_APP_ID || '';
@@ -168,7 +199,8 @@ function identityFromAuthHeader(authorization) {
 /**
  * Enforce a minimum scope for a request's Authorization header. Returns the
  * caller's identity claims on success. Throws an Error with `.status` set to
- * 401 (missing/invalid token) or 403 (under-scoped), so an Express/http handler
+ * 401 (missing/invalid token), 403 (under-scoped) or 503 (NoIdentityKeyError:
+ * the app holds no key to verify any token with), so an Express/http handler
  * can map it to a response.
  *
  * Framework-agnostic — call from an Express middleware passing
@@ -221,4 +253,6 @@ module.exports = {
   identityFromAuthHeader,
   requireScope,
   callerApp,
+  NoIdentityKeyError,
+  NO_IDENTITY_KEY_MESSAGE,
 };
