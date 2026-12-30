@@ -1818,6 +1818,18 @@ function signWebhook(secret, body, at = Math.floor(Date.now() / 1000)) {
   return `t=${t},v1=${mac.digest('hex')}`;
 }
 
+/** The header carrying a webhook request's signature in GitHub's format, which core also takes. */
+const GITHUB_SIGNATURE_HEADER = 'X-Hub-Signature-256';
+
+/**
+ * The X-Hub-Signature-256 value GitHub sends for `body` (the exact bytes or
+ * string sent) signed with `secret`: `sha256=<hex HMAC-SHA256 of the body>`.
+ * It has no timestamp, so core keys its run by the signature alone.
+ */
+function signWebhookGitHub(secret, body) {
+  return `sha256=${require('node:crypto').createHmac('sha256', secret).update(body).digest('hex')}`;
+}
+
 function headerValue(headers, name) {
   if (typeof headers.get === 'function') return headers.get(name) || '';
   const want = name.toLowerCase();
@@ -2151,20 +2163,27 @@ class AutomationClient {
   }
 
   /**
-   * Give the webhook a new `secret`, shown this once; requests signed with
-   * the old one are refused from now on. One that is off rejects with
+   * Give the webhook a new `secret`, shown this once. Requests signed with
+   * the old one are still accepted until the answer's
+   * `previous_secret_expires_at` (core's webhook_rotation_overlap), so
+   * senders can move to the new one; `{ expirePrevious: true }` refuses the
+   * old one at once (a secret that leaked). One that is off rejects with
    * core's 409.
    */
-  async rotateWebhook(automationId) {
-    return this._client._do('POST', `/apps/automation/api/automations/${esc(automationId)}/webhook/rotate`);
+  async rotateWebhook(automationId, { expirePrevious = false } = {}) {
+    return this._client._do('POST', `/apps/automation/api/automations/${esc(automationId)}/webhook/rotate`,
+      { expire_previous: Boolean(expirePrevious) });
   }
 
-  /** Turn the webhook off: its secret is deleted and every request refused. */
+  /** Turn the webhook off: its secrets are deleted and every request refused. */
   async disableWebhook(automationId) {
     await this._client._do('DELETE', `/apps/automation/api/automations/${esc(automationId)}/webhook`);
   }
 
-  /** The webhook: `enabled` and its `url`; never the secret. */
+  /**
+   * The webhook: `enabled`, its `url` and, while a rotated-out secret is
+   * still accepted, `previous_secret_expires_at`; never a secret.
+   */
   async webhook(automationId) {
     return this._client._do('GET', `/apps/automation/api/automations/${esc(automationId)}/webhook`);
   }
@@ -2575,7 +2594,7 @@ module.exports = {
   AppRef, ConfigError, InvalidCacheKeyError, NotTextError, cacheSocketUrl, coreUrlFromEnv,
   AUTOMATION_RUN_ID_HEADER, IDEMPOTENCY_KEY_HEADER, PHASE_RAFT_READY, PHASE_SERVING, PHASE_READY,
   SHARE_READ, SHARE_WRITE, SHARE_ADMIN,
-  WEBHOOK_SIGNATURE_HEADER, signWebhook,
+  WEBHOOK_SIGNATURE_HEADER, signWebhook, GITHUB_SIGNATURE_HEADER, signWebhookGitHub,
   ...automation,
   Migrator: migrator.Migrator,
   crypto,
