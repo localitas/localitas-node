@@ -750,6 +750,22 @@ class LocalitasClient {
   }
 
   /**
+   * The cluster's audit log, newest first: { entries, next }, each entry
+   * { id, actor_id, action, app, resource_type, resource_id, owner_id,
+   * detail, created_at }; next is the before of the page after. filter
+   * narrows it: actorId, ownerId, app, resourceType, resourceId, action,
+   * since (Unix seconds), before, limit. Admins only (core's 403).
+   */
+  async auditLog(filter = {}) {
+    return this._do('GET', `/api/audit${auditQuery(filter)}`);
+  }
+
+  /** What was done to your things and to you, narrowed as auditLog. */
+  async myAudit(filter = {}) {
+    return this._do('GET', `/api/audit/mine${auditQuery(filter)}`);
+  }
+
+  /**
    * What every app asks for in its roles.json, read from the apps now:
    * { requests: [{ app, request, role, status }], problems: [...] }, status
    * pending, approved or changed. Admins only.
@@ -1326,6 +1342,17 @@ class AppRef {
 
 function esc(s) {
   return encodeURIComponent(String(s));
+}
+
+/** An audit log listing's query string from its filter, '' for none. */
+function auditQuery(filter) {
+  const names = { actorId: 'actor_id', ownerId: 'owner_id', app: 'app', resourceType: 'resource_type', resourceId: 'resource_id', action: 'action', since: 'since', before: 'before', limit: 'limit' };
+  const q = new URLSearchParams();
+  for (const [key, name] of Object.entries(names)) {
+    if (filter[key]) q.set(name, String(filter[key]));
+  }
+  const s = q.toString();
+  return s ? `?${s}` : '';
 }
 
 /** A mapped task instance's index: an integer from 0. */
@@ -2124,9 +2151,10 @@ class AutomationClient {
    * Hand the automation to userId, who owns it from then on: its runs act
    * as them, its grants stay, its webhook is turned off, and its previous
    * owner keeps no access unless a grant gives it. Resolves { automation_id,
-   * owner_id, previous_owner_id }. Only its owner transfers it, or an admin
-   * of the cluster when its owner is gone (core's 403); a person whose
-   * account makes no automations or who could not save it rejects with
+   * owner_id, previous_owner_id }. Its owner transfers it, or an admin of
+   * the cluster (recorded in the audit log, its owner told); anyone else
+   * rejects with core's 403. A person whose account makes no automations
+   * or who could not save it rejects with
    * core's 400, a run or backfill going or a name the new owner has with
    * core's 409.
    */
@@ -2138,6 +2166,26 @@ class AutomationClient {
   /** The automations other people shared with you, each with your level on it (access). */
   async listShared() {
     const r = await this._client._do('GET', '/apps/automation/api/automations?source=shared');
+    return (r && r.automations) || [];
+  }
+
+  /**
+   * The automation, with your level on it (access) and, for an admin of
+   * the cluster on another person's, admin_control: what they open and
+   * change is recorded and its owner told.
+   */
+  async get(automationId) {
+    return this._client._do('GET', `/apps/automation/api/automations/${esc(automationId)}`);
+  }
+
+  /**
+   * Other people's automations you may read, each with its owner (id, name,
+   * email, state: active, disabled or gone): every person's for an admin of
+   * the cluster, what is shared with anyone else. awayOnly keeps those
+   * whose owner is disabled or gone, for an admin to transfer or delete.
+   */
+  async listEveryones(awayOnly = false) {
+    const r = await this._client._do('GET', `/apps/automation/api/automations?source=everyone${awayOnly ? '&owner=away' : ''}`);
     return (r && r.automations) || [];
   }
 
