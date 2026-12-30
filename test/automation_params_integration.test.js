@@ -65,7 +65,7 @@ async function main() {
     await assert.rejects(n1.automation().trigger(auto.id, { conf: { days: 99 } }), (e) => e.statusCode === 400 && /over maximum 30/.test(e.message));
     const done = await n2.automation().waitForRun(run.id, { timeout: 120000 });
     assert.strictEqual(done.status, 'completed');
-    assert.deepStrictEqual(ep.bodies.map((b) => JSON.parse(b)), [{ city: 'Lyon', days: '7', by: 'manual' }]);
+    assert.deepStrictEqual(ep.bodies.map((b) => JSON.parse(b)), [{ city: 'Lyon', days: 7, by: 'manual' }]);
     console.log('  PASS: a keyed trigger with a conf makes one run whose task gets the rendered params');
   } catch (e) {
     console.error(`  FAIL: params — ${e.stack || e.message}`);
