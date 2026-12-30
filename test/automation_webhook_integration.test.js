@@ -1,11 +1,14 @@
 /**
  * Integration test for an automation's webhook: enabled through node 1, a
- * request signed with signWebhook and no token runs the automation through
- * node 2; unsigned, rotated-out and disabled ones are refused. Requires the
- * integration cluster (make integration-cluster-start).
+ * request signed with signWebhook (or signWebhookGitHub) and no token runs
+ * the automation through node 2; a rotated-out secret is taken until a
+ * rotation expires it; unsigned, expired and disabled ones are refused.
+ * Requires the integration cluster (make integration-cluster-start).
  */
 
-const { LocalitasClient, WEBHOOK_SIGNATURE_HEADER, signWebhook } = require('../src/index.js');
+const {
+  LocalitasClient, WEBHOOK_SIGNATURE_HEADER, signWebhook, GITHUB_SIGNATURE_HEADER, signWebhookGitHub, webhookPayload,
+} = require('../src/index.js');
 const assert = require('assert');
 const http = require('http');
 const os = require('os');
@@ -33,9 +36,10 @@ async function endpoint() {
   return { url: `http://${lanIP()}:${server.address().port}`, close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) };
 }
 
-async function postHook(base, automationId, body, secret) {
-  const headers = { 'Content-Type': 'application/json' };
-  if (secret) headers[WEBHOOK_SIGNATURE_HEADER] = signWebhook(secret, body);
+async function postHook(base, automationId, body, secret, github = false, extra = {}) {
+  const headers = { 'Content-Type': 'application/json', ...extra };
+  if (secret && github) headers[GITHUB_SIGNATURE_HEADER] = signWebhookGitHub(secret, body);
+  else if (secret) headers[WEBHOOK_SIGNATURE_HEADER] = signWebhook(secret, body);
   const resp = await fetch(`${base}/apps/automation/hooks/${encodeURIComponent(automationId)}`, { method: 'POST', headers, body, redirect: 'manual' });
   const text = await resp.text();
   return { status: resp.status, body: text ? JSON.parse(text) : {} };
@@ -65,13 +69,32 @@ async function main() {
     assert.strictEqual(ok.status, 202, JSON.stringify(ok.body));
     const run = await a.waitForRun(ok.body.run_id, { timeout: 120000 });
     assert.deepStrictEqual([run.status, run.triggered_by], ['completed', 'webhook']);
+    assert.deepStrictEqual(webhookPayload(run), { body: {}, headers: { content_type: 'application/json' } });
+    const push = '{"ref":"refs/heads/main","repository":{"full_name":"octo/hello"},"commits":[],"pusher":{"name":"octo"}}';
+    const pushed = await postHook(n2url, auto.id, push, made.secret, true, { 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': 'sdk-node-delivery' });
+    assert.strictEqual(pushed.status, 202, JSON.stringify(pushed.body));
+    const payload = webhookPayload(await a.waitForRun(pushed.body.run_id, { timeout: 120000 }));
+    assert.deepStrictEqual(payload.body, JSON.parse(push));
+    assert.deepStrictEqual([payload.headers.x_github_event, payload.headers.x_github_delivery], ['push', 'sdk-node-delivery']);
+    assert.strictEqual(payload.headers.x_hub_signature_256, undefined);
+    assert.ok(!JSON.stringify(payload).includes(made.secret));
+    assert.strictEqual((await postHook(n2url, auto.id, '{}', made.secret, true)).status, 202);
+    assert.strictEqual((await postHook(n2url, auto.id, '{}', `${made.secret}x`, true)).status, 401);
     const rotated = await a.rotateWebhook(auto.id);
     assert.notStrictEqual(rotated.secret, made.secret);
-    assert.strictEqual((await postHook(n2url, auto.id, '{}', made.secret)).status, 401);
-    assert.strictEqual((await postHook(n2url, auto.id, '{}', rotated.secret)).status, 202);
+    assert.ok(rotated.previous_secret_expires_at);
+    assert.strictEqual((await a.webhook(auto.id)).previous_secret_expires_at, rotated.previous_secret_expires_at);
+    assert.ok([200, 202].includes((await postHook(n2url, auto.id, '{}', made.secret)).status));
+    assert.ok([200, 202].includes((await postHook(n2url, auto.id, '{}', rotated.secret)).status));
+    const expired = await a.rotateWebhook(auto.id, { expirePrevious: true });
+    assert.strictEqual(expired.previous_secret_expires_at, undefined);
+    for (const old of [made.secret, rotated.secret]) {
+      assert.strictEqual((await postHook(n2url, auto.id, '{}', old)).status, 401);
+    }
+    assert.strictEqual((await postHook(n2url, auto.id, '{}', expired.secret)).status, 202);
     await a.disableWebhook(auto.id);
-    assert.strictEqual((await postHook(n2url, auto.id, '{}', rotated.secret)).status, 401);
-    console.log('  PASS: a signed post with no token runs the automation; unsigned, rotated-out and disabled are refused');
+    assert.strictEqual((await postHook(n2url, auto.id, '{}', expired.secret)).status, 401);
+    console.log('  PASS: a signed post with no token runs the automation, GitHub\'s way too; a rotated-out secret is taken until a rotation expires it; unsigned, expired and disabled are refused');
   } catch (e) {
     console.error(`  FAIL: webhook — ${e.stack || e.message}`);
     failed++;
