@@ -9,7 +9,7 @@ const nodeCrypto = require('node:crypto');
 const { test } = require('node:test');
 const assert = require('node:assert');
 const {
-  LocalitasClient, APIError, WEBHOOK_SIGNATURE_HEADER, signWebhook, GITHUB_SIGNATURE_HEADER, signWebhookGitHub,
+  LocalitasClient, APIError, WEBHOOK_SIGNATURE_HEADER, signWebhook, GITHUB_SIGNATURE_HEADER, signWebhookGitHub, webhookPayload,
 } = require('../src/index');
 
 const ON = { automation_id: 'auto_1', enabled: true, url: 'https://h/apps/automation/hooks/auto_1', signature_header: 'Localitas-Signature' };
@@ -93,6 +93,15 @@ test("signWebhookGitHub is GitHub's: their docs' test values", () => {
   assert.strictEqual(signWebhookGitHub("It's a Secret to Everybody", Buffer.from('Hello, World!')), got);
   assert.notStrictEqual(signWebhookGitHub("It's a Secret to Everybody", 'Hello, World?'), got);
   assert.strictEqual(GITHUB_SIGNATURE_HEADER, 'X-Hub-Signature-256');
+});
+
+test("webhookPayload reads a webhook run's request, and nothing from other runs", () => {
+  const data = { body: { ref: 'refs/heads/main' }, headers: { x_github_event: 'push' } };
+  assert.deepStrictEqual(webhookPayload({ triggered_by: 'webhook', event_data: data }), data);
+  assert.deepStrictEqual(webhookPayload({ triggered_by: 'webhook', event_data: JSON.stringify(data) }), data);
+  for (const other of [null, {}, { triggered_by: 'manual', event_data: data }, { triggered_by: 'webhook', event_data: { city: 'Lyon' } }, { triggered_by: 'webhook', event_data: 'not json' }]) {
+    assert.strictEqual(webhookPayload(other), null);
+  }
 });
 
 test("signWebhook is the help's openssl recipe", () => {

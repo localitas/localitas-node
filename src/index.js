@@ -1830,6 +1830,23 @@ function signWebhookGitHub(secret, body) {
   return `sha256=${require('node:crypto').createHmac('sha256', secret).update(body).digest('hex')}`;
 }
 
+/**
+ * The request a run its webhook started carries as its `event_data`, and
+ * its tasks read as `{{event.body.<field>}}` and `{{event.headers.<name>}}`:
+ * `{ body, headers }`, the headers that say what the delivery is keyed in
+ * lower case with - as _ (`x_github_event`, `x_github_delivery`, …), never
+ * a signature, token or cookie. null for any other run.
+ */
+function webhookPayload(run) {
+  if (!run || run.triggered_by !== 'webhook') return null;
+  let data = run.event_data;
+  if (typeof data === 'string') {
+    try { data = JSON.parse(data); } catch { return null; }
+  }
+  if (!data || typeof data !== 'object' || !data.headers || typeof data.headers !== 'object') return null;
+  return { body: data.body === undefined ? null : data.body, headers: data.headers };
+}
+
 function headerValue(headers, name) {
   if (typeof headers.get === 'function') return headers.get(name) || '';
   const want = name.toLowerCase();
@@ -2594,7 +2611,7 @@ module.exports = {
   AppRef, ConfigError, InvalidCacheKeyError, NotTextError, cacheSocketUrl, coreUrlFromEnv,
   AUTOMATION_RUN_ID_HEADER, IDEMPOTENCY_KEY_HEADER, PHASE_RAFT_READY, PHASE_SERVING, PHASE_READY,
   SHARE_READ, SHARE_WRITE, SHARE_ADMIN,
-  WEBHOOK_SIGNATURE_HEADER, signWebhook, GITHUB_SIGNATURE_HEADER, signWebhookGitHub,
+  WEBHOOK_SIGNATURE_HEADER, signWebhook, GITHUB_SIGNATURE_HEADER, signWebhookGitHub, webhookPayload,
   ...automation,
   Migrator: migrator.Migrator,
   crypto,

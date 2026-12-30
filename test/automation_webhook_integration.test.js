@@ -7,7 +7,7 @@
  */
 
 const {
-  LocalitasClient, WEBHOOK_SIGNATURE_HEADER, signWebhook, GITHUB_SIGNATURE_HEADER, signWebhookGitHub,
+  LocalitasClient, WEBHOOK_SIGNATURE_HEADER, signWebhook, GITHUB_SIGNATURE_HEADER, signWebhookGitHub, webhookPayload,
 } = require('../src/index.js');
 const assert = require('assert');
 const http = require('http');
@@ -36,8 +36,8 @@ async function endpoint() {
   return { url: `http://${lanIP()}:${server.address().port}`, close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) };
 }
 
-async function postHook(base, automationId, body, secret, github = false) {
-  const headers = { 'Content-Type': 'application/json' };
+async function postHook(base, automationId, body, secret, github = false, extra = {}) {
+  const headers = { 'Content-Type': 'application/json', ...extra };
   if (secret && github) headers[GITHUB_SIGNATURE_HEADER] = signWebhookGitHub(secret, body);
   else if (secret) headers[WEBHOOK_SIGNATURE_HEADER] = signWebhook(secret, body);
   const resp = await fetch(`${base}/apps/automation/hooks/${encodeURIComponent(automationId)}`, { method: 'POST', headers, body, redirect: 'manual' });
@@ -69,6 +69,15 @@ async function main() {
     assert.strictEqual(ok.status, 202, JSON.stringify(ok.body));
     const run = await a.waitForRun(ok.body.run_id, { timeout: 120000 });
     assert.deepStrictEqual([run.status, run.triggered_by], ['completed', 'webhook']);
+    assert.deepStrictEqual(webhookPayload(run), { body: {}, headers: { content_type: 'application/json' } });
+    const push = '{"ref":"refs/heads/main","repository":{"full_name":"octo/hello"},"commits":[],"pusher":{"name":"octo"}}';
+    const pushed = await postHook(n2url, auto.id, push, made.secret, true, { 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': 'sdk-node-delivery' });
+    assert.strictEqual(pushed.status, 202, JSON.stringify(pushed.body));
+    const payload = webhookPayload(await a.waitForRun(pushed.body.run_id, { timeout: 120000 }));
+    assert.deepStrictEqual(payload.body, JSON.parse(push));
+    assert.deepStrictEqual([payload.headers.x_github_event, payload.headers.x_github_delivery], ['push', 'sdk-node-delivery']);
+    assert.strictEqual(payload.headers.x_hub_signature_256, undefined);
+    assert.ok(!JSON.stringify(payload).includes(made.secret));
     assert.strictEqual((await postHook(n2url, auto.id, '{}', made.secret, true)).status, 202);
     assert.strictEqual((await postHook(n2url, auto.id, '{}', `${made.secret}x`, true)).status, 401);
     const rotated = await a.rotateWebhook(auto.id);
