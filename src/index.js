@@ -684,8 +684,9 @@ class LocalitasClient {
     return result?.permission || '';
   }
 
-  // The *AsUser methods let an app backend, holding an admin-scoped system
-  // token, act for the user making the request.
+  // The *AsUser methods let an app backend, holding the node's system token,
+  // act for the user making the request. Core admits them from that token
+  // alone: a person's token, an admin's too, is refused with 403.
 
   async setResourceOwnerAsUser(userId, app, resourceType, resourceId) {
     return this._do('POST', `/api/permissions/users/${esc(userId)}/set-owner`, {
