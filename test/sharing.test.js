@@ -69,3 +69,30 @@ test("a refusal rejects with core's answer, and a bad share sends nothing", asyn
     await c.close();
   }
 });
+
+const groupRoutes = {
+  'POST /apps/automation/api/automations/auto_1/shares': [201, SHARES],
+  'DELETE /apps/automation/api/automations/auto_1/shares/groups/fam%20ily': [204, null],
+  'POST /apps/automation/api/automations/auto_1/transfer': [200, { automation_id: 'auto_1', owner_id: 'bob', previous_owner_id: 'alice' }],
+  'POST /apps/automation/api/automations/auto_busy/transfer': [409, { error: 'cannot transfer now: a run of it is going' }],
+};
+
+test('shareGroup sends the group, unshareGroup its route, transfer the new owner', async () => {
+  const c = await core(groupRoutes);
+  try {
+    const a = new LocalitasClient(c.url, 't').automation();
+    await a.shareGroup('auto_1', 'family', SHARE_WRITE);
+    assert.deepStrictEqual(c.calls[0].body, { group_id: 'family', level: 'write' });
+    assert.strictEqual(await a.unshareGroup('auto_1', 'fam ily'), undefined);
+    assert.strictEqual(c.calls[1].route, 'DELETE /apps/automation/api/automations/auto_1/shares/groups/fam%20ily');
+    assert.deepStrictEqual(await a.transfer('auto_1', 'bob'), { automation_id: 'auto_1', owner_id: 'bob', previous_owner_id: 'alice' });
+    assert.deepStrictEqual(c.calls[2].body, { user_id: 'bob' });
+    await assert.rejects(a.transfer('auto_busy', 'bob'), (err) => err instanceof APIError && err.statusCode === 409);
+    await assert.rejects(a.transfer('auto_1', ''), /names the person/);
+    await assert.rejects(a.shareGroup('auto_1', ''), /names the group/);
+    await assert.rejects(a.shareGroup('auto_1', 'family', 'owner'), /read, write or admin/);
+    assert.strictEqual(c.calls.length, 4);
+  } finally {
+    await c.close();
+  }
+});
