@@ -189,6 +189,82 @@ function isRefused(err) {
   return err instanceof APIError && err.statusCode >= 400 && err.statusCode < 500 && err.statusCode !== 408 && err.statusCode !== 429;
 }
 
+/**
+ * This app's own area of the cluster's managed files: the tree core keeps
+ * for the app under its ID (owner app:<its ID>), replicated as every managed
+ * file is. The app reaches it with its own token and no role, as it reaches
+ * its own databases and caches; no person, admin or other app does. When the
+ * app is uninstalled its files go to the area's trash. Hold a file by its ID:
+ * its path only shows where it is.
+ */
+class AppFiles {
+  constructor(client) {
+    this._client = client;
+    const appId = process.env.LOCALITAS_APP_ID || '';
+    this._owner = appId ? `app:${appId}` : '';
+  }
+
+  _path(rest, query = {}) {
+    if (!this._owner) {
+      throw new ConfigError("LOCALITAS_APP_ID is not set: core sets it for every app it starts; an app's own files are kept under its ID");
+    }
+    return '/apps/filesystem/api/nodes' + rest + '?' + new URLSearchParams({ ...query, owner_id: this._owner });
+  }
+
+  /** Store body (a Buffer or Uint8Array) as a new file named name in the
+   *  area's folder folder, a path made as needed ('' for the area's top),
+   *  under a free variant of the name where it is taken ("name (2).ext");
+   *  resolves to its node. */
+  async create(folder, name, body) {
+    const query = { name, conflict: 'rename' };
+    if (folder) query.folder = folder;
+    const path = this._path('', query);
+    const headers = { 'Content-Type': 'application/octet-stream' };
+    const bearer = await this._client._bearer();
+    if (bearer) headers['Authorization'] = `Bearer ${bearer}`;
+    const { resp, text } = await send('POST', this._client._url(path), { headers, body });
+    if (!resp.ok) throw new APIError('POST', path, resp.status, text, retryAfterMs(resp.headers.get('retry-after')));
+    const node = parseJSON(text);
+    if (!node?.id) throw new Error(`core stored ${name} but named no file ID`);
+    return node;
+  }
+
+  /** The area's file or folder id. */
+  async stat(id) {
+    return this._client._do('GET', this._path(`/${esc(id)}`));
+  }
+
+  /** Move the area's file or folder id to the area's trash. */
+  async remove(id) {
+    await this._client._do('DELETE', this._path(`/${esc(id)}`));
+  }
+
+  /** The length bytes of the area's file id from offset, read from
+   *  whichever node holds them, as a Buffer. Core's answer must be those
+   *  bytes (206 from offset): the whole file, or bytes from elsewhere,
+   *  rejects, never bytes at the wrong place. */
+  async readRange(id, offset, length) {
+    if (!(offset >= 0) || !(length > 0)) throw new RangeError(`a range of ${length} bytes from ${offset} is no range`);
+    const path = this._path(`/${esc(id)}/content`);
+    const headers = { Range: `bytes=${offset}-${offset + length - 1}` };
+    const bearer = await this._client._bearer();
+    if (bearer) headers['Authorization'] = `Bearer ${bearer}`;
+    let resp;
+    try {
+      resp = await fetch(this._client._url(path), { method: 'GET', headers });
+    } catch (e) {
+      throw new TransportError('GET', this._client._url(path), e);
+    }
+    if (!resp.ok) throw new APIError('GET', path, resp.status, await resp.text(), retryAfterMs(resp.headers.get('retry-after')));
+    const got = /^bytes (\d+)-\d+\/(\d+|\*)$/.exec(resp.headers.get('content-range') || '');
+    if (resp.status !== 206 || !got || Number(got[1]) !== offset) {
+      await resp.arrayBuffer();
+      throw new Error(`asked core for bytes ${offset}-${offset + length - 1} of ${id}, it answered ${resp.status} ${JSON.stringify(resp.headers.get('content-range') || '')}`);
+    }
+    return Buffer.from(await resp.arrayBuffer()).subarray(0, length);
+  }
+}
+
 /** A client is missing configuration it cannot guess, such as CORE_URL. */
 class ConfigError extends Error {
   constructor(message) {
@@ -1087,6 +1163,11 @@ class LocalitasClient {
   /** Set user userId's quota: bytes, 0 for unlimited, null for the default; returns their use under it (admin). */
   async setUserQuota(userId, quotaBytes) {
     return this._do('PUT', `/apps/filesystem/api/users/${esc(userId)}/quota`, { quota_bytes: quotaBytes === undefined ? null : quotaBytes });
+  }
+
+  /** This app's own area of the managed files (AppFiles), named by the ID core gave the app (LOCALITAS_APP_ID). */
+  appFiles() {
+    return new AppFiles(this);
   }
 
   // ── Metrics (TSDB) ─────────────────────────────────────────
@@ -2743,7 +2824,7 @@ const automation = require('./automation');
 
 module.exports = {
   LocalitasClient, Database, CacheRef, ListRef, SetRef, HashRef, SortedSetRef,
-  QueueRef, StackRef, PubSubRef, PubSubWS, CLOSE_SIGNED_OUT, AutomationClient, APIError, TransportError, isRefused, Announcement, defaultToken,
+  QueueRef, StackRef, PubSubRef, PubSubWS, CLOSE_SIGNED_OUT, AutomationClient, AppFiles, APIError, TransportError, isRefused, Announcement, defaultToken,
   AppRef, ConfigError, InvalidCacheKeyError, NotTextError, cacheSocketUrl, coreUrlFromEnv,
   AUTOMATION_RUN_ID_HEADER, IDEMPOTENCY_KEY_HEADER, PHASE_RAFT_READY, PHASE_SERVING, PHASE_READY,
   SHARE_READ, SHARE_WRITE, SHARE_ADMIN,
