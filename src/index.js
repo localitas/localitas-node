@@ -2447,6 +2447,13 @@ class AutomationClient {
 }
 
 /**
+ * The close code of a socket core closed because the session or token it was
+ * opened with has ended (signed out, revoked, its person disabled): sign in
+ * again rather than connect again.
+ */
+const CLOSE_SIGNED_OUT = 4401;
+
+/**
  * WebSocket-based real-time pub/sub client for Localitas DurablePubSub.
  *
  * Provides automatic reconnection with exponential backoff, cursor-based
@@ -2589,7 +2596,9 @@ class PubSubWS {
   /**
    * Register an event listener.
    *
-   * @param {string} event - Event name: 'connected', 'disconnected', 'error', 'reconnecting'.
+   * @param {string} event - Event name: 'connected', 'disconnected', 'error', 'reconnecting',
+   *   or 'signed_out' ({code, reason}) when core closes the socket because the session or token
+   *   it was opened with has ended (CLOSE_SIGNED_OUT): the client does not connect again.
    * @param {Function} callback - Event handler.
    */
   on(event, callback) {
@@ -2638,7 +2647,13 @@ class PubSubWS {
       }
     });
 
-    this._ws.on('close', () => {
+    this._ws.on('close', (code, reason) => {
+      if (code === CLOSE_SIGNED_OUT) {
+        // The session or token it was opened with has ended: connecting
+        // again would be refused for as long as it tried.
+        this._intentionalClose = true;
+        this._emit('signed_out', { code, reason: reason ? reason.toString() : '' });
+      }
       this._emit('disconnected');
       if (!this._intentionalClose) {
         this._reconnect();
@@ -2728,7 +2743,7 @@ const automation = require('./automation');
 
 module.exports = {
   LocalitasClient, Database, CacheRef, ListRef, SetRef, HashRef, SortedSetRef,
-  QueueRef, StackRef, PubSubRef, PubSubWS, AutomationClient, APIError, TransportError, isRefused, Announcement, defaultToken,
+  QueueRef, StackRef, PubSubRef, PubSubWS, CLOSE_SIGNED_OUT, AutomationClient, APIError, TransportError, isRefused, Announcement, defaultToken,
   AppRef, ConfigError, InvalidCacheKeyError, NotTextError, cacheSocketUrl, coreUrlFromEnv,
   AUTOMATION_RUN_ID_HEADER, IDEMPOTENCY_KEY_HEADER, PHASE_RAFT_READY, PHASE_SERVING, PHASE_READY,
   SHARE_READ, SHARE_WRITE, SHARE_ADMIN,

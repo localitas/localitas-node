@@ -103,3 +103,42 @@ describe('PubSubWS', () => {
     assert.deepStrictEqual(await latestGot.next(), { seq: 6, value: 'next', channel: 'news' });
   });
 });
+
+// A socket core closes with 4401 was opened with a session or token that has
+// ended (signed out, revoked, its person disabled): the client tells its
+// 'signed_out' listeners and does not connect again, which core would refuse
+// for as long as it tried.
+describe('PubSubWS signed out', () => {
+  it('a socket closed signed out is not reconnected', async () => {
+    const { CLOSE_SIGNED_OUT } = require('../src/index');
+    const server = new WebSocketServer({ port: 0 });
+    let opened = 0;
+    server.on('connection', (socket) => {
+      opened++;
+      socket.send(JSON.stringify({ type: 'connected', data: { cache: 'test' } }));
+      socket.close(4401, 'signed out');
+    });
+    await new Promise((r) => server.on('listening', r));
+    const ps = new PubSubWS({
+      url: `ws://127.0.0.1:${server.address().port}/apps/cache/ws/test`,
+      token: 't', reconnectInterval: 50, maxReconnectInterval: 100,
+    });
+    try {
+      let reconnecting = 0;
+      ps.on('reconnecting', () => { reconnecting++; });
+      const signedOut = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('no signed_out event for a socket closed with 4401')), 5000);
+        ps.on('signed_out', (ev) => { clearTimeout(timer); resolve(ev); });
+      });
+      assert.deepStrictEqual(signedOut, { code: CLOSE_SIGNED_OUT, reason: 'signed out' });
+      // A reconnect would come within the interval; ten of them pass.
+      await new Promise((r) => setTimeout(r, 1000));
+      assert.strictEqual(reconnecting, 0, 'the client reconnects after it was signed out');
+      assert.strictEqual(opened, 1);
+    } finally {
+      ps.close();
+      server.clients.forEach((socket) => socket.terminate());
+      await new Promise((r) => server.close(r));
+    }
+  });
+});
