@@ -219,7 +219,7 @@ class AppFiles {
     const query = { name, conflict: 'rename' };
     if (folder) query.folder = folder;
     const path = this._path('', query);
-    const headers = { 'Content-Type': 'application/octet-stream' };
+    const headers = this._client._keyed('POST', { 'Content-Type': 'application/octet-stream' });
     const bearer = await this._client._bearer();
     if (bearer) headers['Authorization'] = `Bearer ${bearer}`;
     const { resp, text } = await send('POST', this._client._url(path), { headers, body });
@@ -355,6 +355,8 @@ class LocalitasClient {
     this.token = token;
     /** Unix seconds now; identity tokens are refreshed against it. */
     this.now = () => Date.now() / 1000;
+    /** The Idempotency-Key this client's writes carry (withIdempotencyKey). */
+    this.idempotencyKey = '';
   }
 
   /** The client of an app: core's URL (CORE_URL) and the app's token
@@ -412,6 +414,37 @@ class LocalitasClient {
 
   withToken(token) {
     return new LocalitasClient(this.baseUrl, token);
+  }
+
+  /**
+   * This client with its writes (every call but GET and HEAD) sent with key
+   * as their Idempotency-Key: core applies each at most once, answering the
+   * same write sent again with its first answer (Idempotent-Replayed: true),
+   * 409 while the first still runs and 422 for the key with another write;
+   * a key is kept for core.idempotency.ttl (24h). Use one key per write,
+   * and the same key for every attempt of it:
+   *
+   *   const keyed = client.withIdempotencyKey(crypto.randomUUID());
+   *   await keyed.sqlExec(db, 'INSERT INTO orders (id) VALUES (?)', 42);
+   *   // on a failure that may have applied, send it again through keyed
+   *
+   * Uploads (tus) resume by offset and carry none.
+   * @returns {LocalitasClient}
+   */
+  withIdempotencyKey(key) {
+    const c = new LocalitasClient(this.baseUrl, this.token);
+    c.now = this.now;
+    c.idempotencyKey = key || '';
+    return c;
+  }
+
+  /** headers with this client's Idempotency-Key when method writes and
+   *  headers name none. */
+  _keyed(method, headers) {
+    const out = { ...headers };
+    const named = Object.keys(out).some((k) => k.toLowerCase() === 'idempotency-key');
+    if (this.idempotencyKey && method !== 'GET' && method !== 'HEAD' && !named) out['Idempotency-Key'] = this.idempotencyKey;
+    return out;
   }
 
   /**
@@ -533,7 +566,7 @@ class LocalitasClient {
     let route = '/apps/data/api/databases/import';
     if (name) route += `?name=${encodeURIComponent(name)}`;
     const url = this._url(route);
-    const headers = { 'Content-Type': 'application/vnd.sqlite3' };
+    const headers = this._keyed('POST', { 'Content-Type': 'application/vnd.sqlite3' });
     const bearer = await this._bearer();
     if (bearer) headers['Authorization'] = `Bearer ${bearer}`;
     const opts = { method: 'POST', headers };
@@ -1195,7 +1228,7 @@ class LocalitasClient {
 
   /** Ingest DogStatsD-format metric lines (text/plain). Returns accepted count. */
   async ingestDogStatsD(lines) {
-    const headers = { 'Content-Type': 'text/plain' };
+    const headers = this._keyed('POST', { 'Content-Type': 'text/plain' });
     const bearer = await this._bearer();
     if (bearer) headers['Authorization'] = `Bearer ${bearer}`;
     const { resp, text } = await send('POST', this._url('/apps/tsdb/api/ingest'), { headers, body: lines });
@@ -1253,7 +1286,7 @@ class LocalitasClient {
     const url = this._url(path);
     const opts = {
       method,
-      headers: { ...headers },
+      headers: this._keyed(method, headers),
       signal,
     };
 
@@ -1277,7 +1310,7 @@ class LocalitasClient {
 
   /** Call core with a text body of contentType and return the answer's body as text. */
   async _doText(method, path, body = null, contentType = '') {
-    const opts = { method, headers: {} };
+    const opts = { method, headers: this._keyed(method, {}) };
     const bearer = await this._bearer();
     if (bearer) opts.headers['Authorization'] = `Bearer ${bearer}`;
     if (contentType) opts.headers['Content-Type'] = contentType;
