@@ -1,6 +1,7 @@
-// A process core did not start (an app launchd runs, a tool) finds core
-// through the core.env core writes in its home, as the Go and Python SDKs
-// do; the environment core gives an app it starts wins over the file.
+// A process finds core through its environment alone: core sets CORE_URL and
+// LOCALITAS_API_TOKEN for every app it starts, and `localitas run` for any
+// other process. No file of the node's home is read, as in the Go and Python
+// SDKs.
 const { LocalitasClient, ConfigError, defaultToken } = require('../src/index');
 const fs = require('fs');
 const http = require('http');
@@ -8,8 +9,6 @@ const os = require('os');
 const path = require('path');
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert');
-
-process.env.LOCALITAS_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'localitas-home-'));
 
 async function withEnv(values, fn) {
   const saved = {};
@@ -28,12 +27,7 @@ async function withEnv(values, fn) {
   }
 }
 
-function writeHome(home, body) {
-  fs.mkdirSync(home, { recursive: true });
-  fs.writeFileSync(path.join(home, 'core.env'), body, { mode: 0o600 });
-}
-
-describe('a native run finds core in its home', () => {
+describe('a process finds core in its environment alone', () => {
   let server;
   let url;
   const calls = [];
@@ -48,46 +42,33 @@ describe('a native run finds core in its home', () => {
   });
   after(() => server.close());
 
-  it('reaches the core of its home with the token it wrote', async () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'home-'));
-    writeHome(home, `# written by localitas-core\nCORE_URL=${url}\nLOCALITAS_API_TOKEN=lt_node\n`);
-    await withEnv({ CORE_URL: undefined, LOCALITAS_API_TOKEN: undefined, LOCALITAS_HOME: home }, async () => {
-      const client = LocalitasClient.default();
-      assert.strictEqual(defaultToken(), 'lt_node');
-      await client.listDatabases();
-    });
-    assert.strictEqual(calls.pop(), '/apps/data/api/databases Bearer lt_node');
-  });
-
-  it('takes ~/.localitas as the home without LOCALITAS_HOME', async () => {
-    const user = fs.mkdtempSync(path.join(os.tmpdir(), 'user-'));
-    writeHome(path.join(user, '.localitas'), `CORE_URL=${url}\nLOCALITAS_API_TOKEN=lt_node\n`);
-    await withEnv({ CORE_URL: undefined, LOCALITAS_API_TOKEN: undefined, LOCALITAS_HOME: undefined, HOME: user }, () => {
-      assert.strictEqual(LocalitasClient.default().baseUrl, url);
-    });
-  });
-
-  it('lets the environment win over the home', async () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'home-'));
-    writeHome(home, 'CORE_URL=http://core.invalid:1\nLOCALITAS_API_TOKEN=lt_node\n');
-    await withEnv({ CORE_URL: url, LOCALITAS_API_TOKEN: 'lt_container', LOCALITAS_HOME: home }, async () => {
+  it('reaches the core its environment names with the token it gives', async () => {
+    await withEnv({ CORE_URL: url, LOCALITAS_API_TOKEN: 'lt_container' }, async () => {
+      assert.strictEqual(defaultToken(), 'lt_container');
       await LocalitasClient.default().listDatabases();
     });
     assert.strictEqual(calls.pop(), '/apps/data/api/databases Bearer lt_container');
   });
 
-  it('fails naming the variable and the file when nothing is configured', async () => {
+  it('reads no file of the home, naming the variable and localitas run', async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'home-'));
-    await withEnv({ CORE_URL: undefined, LOCALITAS_API_TOKEN: undefined, LOCALITAS_HOME: home }, () => {
-      assert.throws(() => LocalitasClient.default(), (e) => e instanceof ConfigError && /CORE_URL is not set/.test(e.message) && e.message.includes(path.join(home, 'core.env')));
+    fs.writeFileSync(path.join(home, 'core.env'), `CORE_URL=${url}\nLOCALITAS_API_TOKEN=lt_node\n`, { mode: 0o600 });
+    fs.writeFileSync(path.join(home, 'config.yaml'), 'core:\n  auth:\n    api_token: lt_node\n', { mode: 0o600 });
+    await withEnv({ CORE_URL: undefined, LOCALITAS_API_TOKEN: undefined, LOCALITAS_HOME: home, HOME: home }, () => {
+      assert.throws(() => LocalitasClient.default(), (e) => e instanceof ConfigError && /CORE_URL is not set/.test(e.message) && e.message.includes('localitas run'));
+      assert.strictEqual(defaultToken(), '');
     });
   });
 
-  it('refuses a URL in the home that is not core\'s, naming the file', async () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'home-'));
-    writeHome(home, 'CORE_URL=core.invalid:1\nLOCALITAS_API_TOKEN=lt_node\n');
-    await withEnv({ CORE_URL: undefined, LOCALITAS_API_TOKEN: undefined, LOCALITAS_HOME: home }, () => {
-      assert.throws(() => LocalitasClient.default(), (e) => e instanceof ConfigError && e.message.includes('core.env'));
+  it('names the token variable when only the URL is set', async () => {
+    await withEnv({ CORE_URL: url, LOCALITAS_API_TOKEN: undefined }, () => {
+      assert.throws(() => LocalitasClient.default(), (e) => e instanceof ConfigError && /LOCALITAS_API_TOKEN is not set/.test(e.message) && e.message.includes('localitas run'));
+    });
+  });
+
+  it('refuses a URL that is not core\'s, naming it', async () => {
+    await withEnv({ CORE_URL: 'core.invalid:1', LOCALITAS_API_TOKEN: 'lt_node' }, () => {
+      assert.throws(() => LocalitasClient.default(), (e) => e instanceof ConfigError && e.message.includes('"core.invalid:1" (from the environment)'));
     });
   });
 });
