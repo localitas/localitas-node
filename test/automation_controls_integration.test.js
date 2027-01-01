@@ -4,7 +4,7 @@
  * Requires the integration cluster (make integration-cluster-start).
  */
 
-const { LocalitasClient } = require('../src/index.js');
+const { LocalitasClient, APIError } = require('../src/index.js');
 const assert = require('assert');
 const http = require('http');
 const os = require('os');
@@ -200,6 +200,44 @@ async function main() {
       for (const a of autos) await n1._do('DELETE', `/apps/automation/api/automations/${a.id}`);
       await ran.close();
       await held.close();
+    }
+  });
+
+  await test("a backfill's conf is checked and every run it makes stores it", async () => {
+    const n1 = new LocalitasClient(integNodeURL(1)).withToken(INTEG_TOKEN);
+    const n2 = new LocalitasClient(integNodeURL(2)).withToken(INTEG_TOKEN);
+    const hour = new Date();
+    hour.setUTCMinutes(0, 0, 0);
+    const ago = (n) => new Date(hour.getTime() - n * 3600000).toISOString().replace('.000Z', 'Z');
+    const ran = await heldEndpoint();
+    ran.release();
+    const name = `node_backfill_conf_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const auto = await n1._do('POST', '/apps/automation/api/automations', {
+      name, description: 'node sdk backfill conf test', trigger_type: 'periodic', is_enabled: true,
+      trigger_config: { periodic: { schedule: '0 * * * *', timezone: 'UTC' } },
+      dag_config: { dag_id: name, name, description: '',
+        params: { city: { type: 'string', default: 'Paris' }, days: { type: 'integer', default: 7, maximum: 30 } },
+        nodes: [
+          { node_id: 'work', node_type: 'http-api', execution_strategy: 'any_node',
+            metadata: { url: `${ran.url}/work`, method: 'POST', max_retries: 0, timeout_ms: 600000, body: { city: '{{params.city}}', days: '{{params.days}}' } } },
+        ] },
+    });
+    try {
+      await assert.rejects(n2.automation().createBackfill(auto.id, ago(2), ago(1), { conf: { days: 99 } }),
+        (e) => e instanceof APIError && e.statusCode === 400 && e.body.includes('days'));
+      assert.deepStrictEqual(await n1.automation().listBackfills(auto.id), []);
+      const b = await n1.automation().createBackfill(auto.id, ago(2), ago(1), { conf: { city: 'Lyon' } });
+      assert.deepStrictEqual(b.conf, { city: 'Lyon' });
+      const runs = (await n2.automation().listRuns(auto.id, { limit: 50 })).filter((r) => r.triggered_by === 'backfill');
+      assert.strictEqual(runs.length, 2);
+      for (const r of runs) {
+        const done = await n2.automation().waitForRun(r.id, { timeout: 120000 });
+        assert.deepStrictEqual([done.status, done.event_data], ['completed', { city: 'Lyon', days: 7 }]);
+      }
+      assert.deepStrictEqual((await n2.automation().getBackfill(b.id)).conf, { city: 'Lyon' });
+    } finally {
+      await n1._do('DELETE', `/apps/automation/api/automations/${auto.id}`);
+      await ran.close();
     }
   });
 
