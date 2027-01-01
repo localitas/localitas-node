@@ -38,6 +38,9 @@ const READY_POLL_TIMEOUT_S = 25;
 // How long core holds one wait for a run before answering that it has not
 // finished, under the same write timeout.
 const RUN_WAIT_HOLD_S = 25;
+// How long core holds one wait for a setting before answering that its node
+// does not run the value yet, under core's 30 s write timeout.
+const SETTING_WAIT_HOLD_S = 25;
 const REDIAL_FIRST_MS = 100;
 const REDIAL_MAX_MS = 5000;
 // How long to wait before asking a ready node again that answered 503
@@ -937,6 +940,48 @@ class LocalitasClient {
    */
   async setClusterSetting(key, value) {
     return this._do('PUT', `/api/cluster/settings/${esc(key)}`, { value });
+  }
+
+  /**
+   * Return key once the node answering runs it with running, the key's type
+   * as JSON, without polling: core's long poll answers as soon as the node
+   * applies a change that makes it run the value, or after core's hold that
+   * it does not, when it asks again. A set is answered once the cluster
+   * committed it; each node runs it once it applied it. The value is
+   * compared as the node runs it: "1h" is the "1h0m0s" it reports. An
+   * undeclared key (404) or a value the key refuses (400) rejects with
+   * core's APIError; a core that cannot answer yet is waited for as
+   * waitForRun waits; the wait rejects after timeout ms.
+   */
+  async awaitClusterSetting(key, running, { timeout = 60000 } = {}) {
+    const signal = AbortSignal.timeout(timeout);
+    const deadline = Date.now() + timeout;
+    const want = JSON.stringify(running);
+    const timedOut = () => new Error(`Timeout waiting for the node to run ${key} ${want}`);
+    for (;;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0 || signal.aborted) throw timedOut();
+      const holdMs = Math.min(SETTING_WAIT_HOLD_S * 1000, remaining);
+      const query = new URLSearchParams({ running: want, timeout: `${holdMs}ms` });
+      let answer;
+      try {
+        answer = await this._do('GET', `/api/cluster/settings/${esc(key)}?${query}`, null, { signal });
+      } catch (e) {
+        if (signal.aborted) throw timedOut();
+        if (!notReady(e)) throw e;
+        try {
+          await this._waitToAskAgain(e, signal);
+        } catch (err) {
+          if (signal.aborted) throw timedOut();
+          throw err;
+        }
+        continue;
+      }
+      if (!answer || answer.reached === undefined) {
+        throw new Error(`core answered no reached for ${key}: it does not wait for settings`);
+      }
+      if (answer.reached) return answer;
+    }
   }
 
   /** Remove key's setting: every node runs it from its own file again. Admins only. */
