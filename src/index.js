@@ -38,6 +38,9 @@ const READY_POLL_TIMEOUT_S = 25;
 // How long core holds one wait for a run before answering that it has not
 // finished, under the same write timeout.
 const RUN_WAIT_HOLD_S = 25;
+// How long core holds one wait for a setting before answering that its node
+// does not run the value yet, under core's 30 s write timeout.
+const SETTING_WAIT_HOLD_S = 25;
 const REDIAL_FIRST_MS = 100;
 const REDIAL_MAX_MS = 5000;
 // How long to wait before asking a ready node again that answered 503
@@ -899,9 +902,82 @@ class LocalitasClient {
     return this._do('PUT', `/api/cluster/settings/${esc(key)}`, { value });
   }
 
+  /**
+   * Return key once the node answering runs it with running, the key's type
+   * as JSON, without polling: core's long poll answers as soon as the node
+   * applies a change that makes it run the value, or after core's hold that
+   * it does not, when it asks again. A set is answered once the cluster
+   * committed it; each node runs it once it applied it. The value is
+   * compared as the node runs it: "1h" is the "1h0m0s" it reports. An
+   * undeclared key (404) or a value the key refuses (400) rejects with
+   * core's APIError; a core that cannot answer yet is waited for as
+   * waitForRun waits; the wait rejects after timeout ms.
+   */
+  async awaitClusterSetting(key, running, { timeout = 60000 } = {}) {
+    const signal = AbortSignal.timeout(timeout);
+    const deadline = Date.now() + timeout;
+    const want = JSON.stringify(running);
+    const timedOut = () => new Error(`Timeout waiting for the node to run ${key} ${want}`);
+    for (;;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0 || signal.aborted) throw timedOut();
+      const holdMs = Math.min(SETTING_WAIT_HOLD_S * 1000, remaining);
+      const query = new URLSearchParams({ running: want, timeout: `${holdMs}ms` });
+      let answer;
+      try {
+        answer = await this._do('GET', `/api/cluster/settings/${esc(key)}?${query}`, null, { signal });
+      } catch (e) {
+        if (signal.aborted) throw timedOut();
+        if (!notReady(e)) throw e;
+        try {
+          await this._waitToAskAgain(e, signal);
+        } catch (err) {
+          if (signal.aborted) throw timedOut();
+          throw err;
+        }
+        continue;
+      }
+      if (!answer || answer.reached === undefined) {
+        throw new Error(`core answered no reached for ${key}: it does not wait for settings`);
+      }
+      if (answer.reached) return answer;
+    }
+  }
+
   /** Remove key's setting: every node runs it from its own file again. Admins only. */
   async resetClusterSetting(key) {
     return this._do('DELETE', `/api/cluster/settings/${esc(key)}`);
+  }
+
+  // The cluster's backup keys (admin): the key slots every S3 backup
+  // drive's bucket holds, each the backup master key wrapped by a key a
+  // person keeps. A slot is { id, kind ('recovery' or 'passphrase'),
+  // created_at, created_by }; a repository written is { drive_id, name,
+  // location, error }, error empty when it was written.
+
+  /** { slots, kit_issued }: nothing that opens a slot. */
+  async backupKeys() {
+    return this._do('GET', '/api/cluster/backup/keys');
+  }
+
+  /**
+   * Issue the emergency kit: { kit: { recovery_key, repository_id, slot },
+   * repositories }. The recovery key is in this answer alone: core keeps no
+   * copy. A later kit names the recovery slot it replaces; one that names
+   * none is refused (409).
+   */
+  async issueBackupKit(replaces = '') {
+    return this._do('POST', '/api/cluster/backup/kit', replaces ? { replaces } : null);
+  }
+
+  /** Add a passphrase slot (at least 12 characters): { slot, repositories }. */
+  async addBackupPassphrase(passphrase) {
+    return this._do('POST', '/api/cluster/backup/keys', { passphrase });
+  }
+
+  /** Remove a key slot from the cluster and every repository; the last one is refused (409). */
+  async removeBackupKey(slotId) {
+    return this._do('DELETE', `/api/cluster/backup/keys/${esc(slotId)}`);
   }
 
   /**
@@ -2221,9 +2297,11 @@ class AutomationClient {
    * that ended ('none' by default). `maxActiveRuns` bounds how many of its
    * runs run at once, beside the automation's own (undefined: core's
    * default, 10; 0: no bound of its own); `reverse` runs the newest slot
-   * first; `conf` is some of the automation's params, checked against them,
-   * every run of the backfill takes. Resolves to the backfill with its
-   * progress; a range that is not one rejects with core's 400, a second
+   * first; `conf` is some of the automation's params, checked against them
+   * (core's 400 naming what is wrong), stored on every run the backfill
+   * makes and on each run it reprocesses; with none, new runs take the
+   * defaults and reprocessed ones keep theirs. Resolves to the backfill with
+   * its progress; a range that is not one rejects with core's 400, a second
    * backfill while one is open with its 409.
    */
   async createBackfill(automationId, from, to, { reprocess = '', maxActiveRuns, reverse = false, conf } = {}) {
